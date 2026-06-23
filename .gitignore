@@ -1,0 +1,21 @@
+# Environnements virtuels
+venv/
+env/
+.env
+
+# Fichiers compilés Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Dossiers de sortie (Rapports et graphiques générés)
+output/charts/*
+!output/charts/.gitkeep
+output/dossiers/*
+!output/dossiers/.gitkeep
+
+# IDE et OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
