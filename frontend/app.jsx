@@ -1,62 +1,54 @@
-const { useState, useEffect } = React;
+const { useState, useEffect, useRef } = React;
 const { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
   LineChart, Line, AreaChart, Area
 } = Recharts;
 
-// --- 1. Fake Mock Data (aligned with our Python backend CadenceAnalyzer) ---
-const mockVessels = [
-  {
-    vessel_name: "MV Grain Carrier",
-    cargo_type: "wheat",
-    total_tonnage: 45000,
-    discharge_days: 15,
-    cadence: 3000.0,
-    efficiency: 90.2,
-    truck_rollout: 84,
-    daily_data: [
-      { day: 'Day 1', tonnes: 2800, trucks: 78 },
-      { day: 'Day 2', tonnes: 3100, trucks: 85 },
-      { day: 'Day 3', tonnes: 3250, trucks: 92 },
-      { day: 'Day 4', tonnes: 3050, trucks: 80 },
-      { day: 'Day 5', tonnes: 3400, trucks: 95 },
-    ]
-  },
-  {
-    vessel_name: "MV Harvest Moon",
-    cargo_type: "corn",
-    total_tonnage: 38000,
-    discharge_days: 12,
-    cadence: 3166.7,
-    efficiency: 94.5,
-    truck_rollout: 90,
-    daily_data: [
-      { day: 'Day 1', tonnes: 3100, trucks: 88 },
-      { day: 'Day 2', tonnes: 3250, trucks: 93 },
-      { day: 'Day 3', tonnes: 3350, trucks: 97 },
-      { day: 'Day 4', tonnes: 3150, trucks: 89 },
-      { day: 'Day 5', tonnes: 3350, trucks: 95 },
-    ]
-  },
-  {
-    vessel_name: "MV Golden Fields",
-    cargo_type: "barley",
-    total_tonnage: 52000,
-    discharge_days: 18,
-    cadence: 2888.9,
-    efficiency: 93.4,
-    truck_rollout: 78,
-    daily_data: [
-      { day: 'Day 1', tonnes: 2700, trucks: 72 },
-      { day: 'Day 2', tonnes: 3000, trucks: 82 },
-      { day: 'Day 3', tonnes: 3100, trucks: 85 },
-      { day: 'Day 4', tonnes: 2650, trucks: 68 },
-      { day: 'Day 5', tonnes: 3100, trucks: 84 },
-    ]
-  }
-];
+// --- API Configuration ---
+const API_URL = 'http://127.0.0.1:8000';
+const CREDENTIALS = {
+  username: 'operateur1',
+  password: 'synertek2026'
+};
 
-// --- 2. Components ---
+// --- Helper for generating realistic daily data from total (similar to api_bridge.py) ---
+function simulateDailyData(totalTonnage, startDateStr, endDateStr) {
+  const start = new Date(startDateStr);
+  const end = new Date(endDateStr);
+  let days = Math.max(Math.ceil((end - start) / (1000 * 60 * 60 * 24)), 1);
+  
+  const dailyAvg = totalTonnage / days;
+  let remaining = totalTonnage;
+  const dailyData = [];
+  
+  for (let i = 1; i <= days; i++) {
+    let tonnes = i === days ? remaining : Math.round(dailyAvg * (0.9 + Math.random() * 0.2));
+    remaining -= tonnes;
+    dailyData.push({
+      day: `Day ${i}`,
+      tonnes: tonnes,
+      trucks: Math.round(tonnes / 35) // Assuming ~35t per truck
+    });
+  }
+  
+  // Calculate cadence and efficiency mock for UI
+  const cadence = totalTonnage / days;
+  const efficiency = Math.min(100, Math.max(0, 85 + Math.random() * 10)).toFixed(1);
+  const avgTrucks = Math.round(totalTonnage / 35 / days);
+  
+  return { dailyData, days, cadence, efficiency, avgTrucks };
+}
+
+// --- Translation map ---
+const TRADUCTION_CEREALES = {
+  "Ble tendre": "wheat",
+  "Ble dur": "durum wheat",
+  "Mais": "corn",
+  "Orge": "barley",
+  "Soja": "soybean",
+};
+
+// --- Components ---
 
 const KPICard = ({ title, value, unit, delayClass }) => (
   <div className={`card animate-fade-in ${delayClass}`}>
@@ -75,7 +67,7 @@ const VesselTable = ({ data }) => {
   };
 
   return (
-    <div className="card animate-fade-in delay-2">
+    <div className="card animate-fade-in delay-2" style={{ overflow: 'hidden' }}>
       <h2 className="section-title">Active Discharge Operations</h2>
       <div style={{ overflowX: 'auto' }}>
         <table className="vessel-table">
@@ -94,13 +86,18 @@ const VesselTable = ({ data }) => {
                 <td style={{ fontWeight: 500, color: '#f8fafc' }}>{v.vessel_name}</td>
                 <td style={{ textTransform: 'capitalize' }}>{v.cargo_type}</td>
                 <td>{v.total_tonnage.toLocaleString()} t</td>
-                <td>{v.cadence.toLocaleString()} t/d</td>
+                <td>{Math.round(v.cadence).toLocaleString()} t/d</td>
                 <td>
                   <span className={`status-indicator ${getStatusClass(v.efficiency)}`}></span>
                   {v.efficiency}%
                 </td>
               </tr>
             ))}
+            {data.length === 0 && (
+              <tr>
+                <td colSpan="5" style={{ textAlign: 'center', color: '#94a3b8' }}>No active vessels found.</td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -109,7 +106,8 @@ const VesselTable = ({ data }) => {
 };
 
 const DischargeChart = ({ data }) => {
-  // We'll chart the first vessel's daily data for the demo
+  if (!data || data.length === 0) return null;
+  // Chart the first vessel's daily data
   const chartData = data[0].daily_data;
   
   return (
@@ -138,13 +136,236 @@ const DischargeChart = ({ data }) => {
   );
 };
 
-// --- 3. Main App ---
+// --- IA Chat Component ---
+const ChatPanel = ({ token }) => {
+  const [isOpen, setIsOpen] = useState(false);
+  const [messages, setMessages] = useState([
+    { role: 'assistant', content: 'Bonjour. Je suis votre agent logistique IA. Comment puis-je vous aider avec les opérations du terminal ?' }
+  ]);
+  const [input, setInput] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const messagesEndRef = useRef(null);
+
+  const scrollToBottom = () => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  useEffect(() => {
+    if (isOpen) {
+      scrollToBottom();
+    }
+  }, [messages, isOpen]);
+
+  const handleSend = async () => {
+    if (!input.trim() || !token) return;
+
+    const userMessage = input.trim();
+    setMessages(prev => [...prev, { role: 'user', content: userMessage }]);
+    setInput('');
+    setIsLoading(true);
+
+    try {
+      const res = await fetch(`${API_URL}/api/ia/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ message: userMessage })
+      });
+      
+      if (!res.ok) throw new Error('Erreur API IA');
+      
+      const data = await res.json();
+      setMessages(prev => [...prev, { role: 'assistant', content: data.response }]);
+    } catch (err) {
+      setMessages(prev => [...prev, { role: 'assistant', content: '⚠️ Désolé, une erreur est survenue lors de la communication avec l\'IA.' }]);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleReset = async () => {
+    if (!token) return;
+    try {
+      await fetch(`${API_URL}/api/ia/reset`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      setMessages([{ role: 'assistant', content: 'Historique de conversation réinitialisé. Comment puis-je vous aider ?' }]);
+    } catch (err) {
+      console.error("Erreur reset IA", err);
+    }
+  };
+
+  return (
+    <>
+      <button className="chat-fab" onClick={() => setIsOpen(true)}>
+        <i data-lucide="message-square" className="lucide-icon"></i>
+      </button>
+
+      <div className={`chat-panel ${isOpen ? 'open' : ''}`}>
+        <div className="chat-header">
+          <div className="chat-title">
+            <i data-lucide="bot" className="lucide-icon"></i> Agent Logistique IA
+          </div>
+          <div className="chat-actions">
+            <button onClick={handleReset} title="Réinitialiser" className="icon-btn">
+              <i data-lucide="refresh-cw" className="lucide-icon-sm"></i>
+            </button>
+            <button onClick={() => setIsOpen(false)} title="Fermer" className="icon-btn">
+              <i data-lucide="x" className="lucide-icon-sm"></i>
+            </button>
+          </div>
+        </div>
+        
+        <div className="chat-messages">
+          {messages.map((msg, idx) => (
+            <div key={idx} className={`message-wrapper ${msg.role}`}>
+              <div className="message-bubble">
+                {msg.content}
+              </div>
+            </div>
+          ))}
+          {isLoading && (
+            <div className="message-wrapper assistant">
+              <div className="message-bubble typing-indicator">
+                <span>.</span><span>.</span><span>.</span>
+              </div>
+            </div>
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+        
+        <div className="chat-input-area">
+          <input 
+            type="text" 
+            placeholder="Posez une question à l'IA..." 
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && handleSend()}
+            disabled={isLoading}
+          />
+          <button onClick={handleSend} disabled={isLoading || !input.trim()}>
+            <i data-lucide="send" className="lucide-icon-sm"></i>
+          </button>
+        </div>
+      </div>
+    </>
+  );
+};
+
+// --- Main App ---
 
 const App = () => {
+  const [vessels, setVessels] = useState([]);
+  const [token, setToken] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  // Initialize lucide icons
+  useEffect(() => {
+    if (window.lucide) {
+      window.lucide.createIcons();
+    }
+  });
+
+  useEffect(() => {
+    const fetchData = async () => {
+      try {
+        setLoading(true);
+        
+        // 1. Authenticate
+        const formData = new URLSearchParams();
+        formData.append('username', CREDENTIALS.username);
+        formData.append('password', CREDENTIALS.password);
+        
+        const authRes = await fetch(`${API_URL}/token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: formData
+        });
+        
+        if (!authRes.ok) throw new Error('Authentification échouée');
+        const authData = await authRes.json();
+        const jwt = authData.access_token;
+        setToken(jwt);
+        
+        const authHeaders = { 'Authorization': `Bearer ${jwt}` };
+        
+        // 2. Fetch Navires
+        const naviresRes = await fetch(`${API_URL}/navires`, { headers: authHeaders });
+        const naviresData = await naviresRes.json();
+        
+        // 3. Fetch Escales
+        const escalesRes = await fetch(`${API_URL}/escales`, { headers: authHeaders });
+        const escalesData = await escalesRes.json();
+        
+        // 4. Merge data
+        const escalesByNavire = {};
+        escalesData.escales.forEach(e => { escalesByNavire[e.nom_navire] = e; });
+        
+        const processedVessels = [];
+        
+        for (const navire of naviresData.navires) {
+          const nom = navire.nom_navire;
+          const escale = escalesByNavire[nom];
+          if (!escale) continue;
+          
+          const tonnage = escale.tonnage_decharge;
+          const cargoType = TRADUCTION_CEREALES[navire.type_cereale] || navire.type_cereale;
+          
+          const simData = simulateDailyData(tonnage, escale.date_debut, escale.date_fin);
+          
+          processedVessels.push({
+            vessel_name: nom,
+            cargo_type: cargoType,
+            total_tonnage: tonnage,
+            discharge_days: simData.days,
+            cadence: simData.cadence,
+            efficiency: parseFloat(simData.efficiency),
+            truck_rollout: simData.avgTrucks,
+            daily_data: simData.dailyData
+          });
+        }
+        
+        setVessels(processedVessels);
+        setLoading(false);
+      } catch (err) {
+        console.error("Erreur de chargement des données", err);
+        setError(err.message);
+        setLoading(false);
+      }
+    };
+    
+    fetchData();
+  }, []);
+
+  if (loading) {
+    return (
+      <div className="dashboard-container flex-center">
+        <div className="spinner"></div>
+        <p style={{ marginTop: '1rem', color: 'var(--text-secondary)' }}>Loading terminal data...</p>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="dashboard-container flex-center">
+        <div className="card" style={{ borderColor: '#ef4444' }}>
+          <h2 style={{ color: '#ef4444' }}>⚠️ Connection Error</h2>
+          <p style={{ marginTop: '1rem', color: 'var(--text-secondary)' }}>Failed to load data: {error}</p>
+          <p style={{ marginTop: '0.5rem', fontSize: '0.9rem' }}>Make sure the FastAPI server is running on port 8000.</p>
+        </div>
+      </div>
+    );
+  }
+
   // Calculate fleet aggregates
-  const fleetCadence = (mockVessels.reduce((acc, v) => acc + v.cadence, 0) / mockVessels.length).toFixed(1);
-  const fleetEfficiency = (mockVessels.reduce((acc, v) => acc + v.efficiency, 0) / mockVessels.length).toFixed(1);
-  const activeVessels = mockVessels.length;
+  const fleetCadence = vessels.length ? (vessels.reduce((acc, v) => acc + v.cadence, 0) / vessels.length).toFixed(1) : 0;
+  const fleetEfficiency = vessels.length ? (vessels.reduce((acc, v) => acc + v.efficiency, 0) / vessels.length).toFixed(1) : 0;
+  const activeVessels = vessels.length;
 
   return (
     <div className="dashboard-container">
@@ -160,9 +381,11 @@ const App = () => {
       </div>
 
       <div className="content-grid">
-        <VesselTable data={mockVessels} />
-        <DischargeChart data={mockVessels} />
+        <VesselTable data={vessels} />
+        <DischargeChart data={vessels} />
       </div>
+
+      {token && <ChatPanel token={token} />}
     </div>
   );
 };
