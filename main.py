@@ -34,6 +34,7 @@ from infrastructure.llm.openai_llm_service import OpenAILLMService
 # ── Application Layer ────────────────────────────────────────────────────────
 from application.agents.ai_logistics_agent import AILogisticsAgent
 from application.analytics.cadence_analyzer import CadenceAnalyzer
+from application.analytics.api_bridge import charger_navires_depuis_api
 from application.automation.dossier_generator import DossierGenerator
 
 # ── Presentation Layer ───────────────────────────────────────────────────────
@@ -132,10 +133,10 @@ def run_analytics_pipeline(
     """
     logger = logging.getLogger("AnalyticsPipeline")
 
-    # Step 1 — Data Ingestion
-    logger.info("Loading mock vessel data …")
-    vessels: list[VesselData] = analyzer.create_mock_data()
-    logger.info("Loaded %d vessel records.", len(vessels))
+    # Step 1 — Data Ingestion (real API data)
+    logger.info("Loading vessel data from API …")
+    vessels: list[VesselData] = charger_navires_depuis_api()
+    logger.info("Loaded %d vessel records from API.", len(vessels))
 
     # Step 2 — KPI Calculation
     logger.info("Computing KPIs …")
