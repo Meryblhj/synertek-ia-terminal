@@ -46,7 +46,7 @@ class HuggingFaceLLMService(ILLMService):
         self,
         model_id: str = "Qwen/Qwen2.5-7B-Instruct",
         api_token: str | None = None,
-        max_new_tokens: int = 512,
+        max_new_tokens: int = 2000,
         temperature: float = 0.7,
     ) -> None:
         self._model_id = model_id

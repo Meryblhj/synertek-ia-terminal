@@ -59,7 +59,7 @@ const KPICard = ({ title, value, unit, delayClass }) => (
   </div>
 );
 
-const VesselTable = ({ data }) => {
+const VesselTable = ({ data, searchTerm, onSearchChange, token, selectedVessel, onSelectVessel }) => {
   const getStatusClass = (efficiency) => {
     if (efficiency >= 93) return 'status-high';
     if (efficiency >= 90) return 'status-med';
@@ -69,6 +69,42 @@ const VesselTable = ({ data }) => {
   return (
     <div className="card animate-fade-in delay-2" style={{ overflow: 'hidden' }}>
       <h2 className="section-title">Active Discharge Operations</h2>
+      
+      {/* Search Bar */}
+      <div className="search-bar-container">
+        <div className="search-input-wrapper">
+          <svg className="search-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input
+            type="text"
+            className="search-input"
+            placeholder="Rechercher par nom ou cargaison..."
+            value={searchTerm}
+            onChange={(e) => onSearchChange(e.target.value)}
+            id="vessel-search-input"
+          />
+          {searchTerm && (
+            <button 
+              className="search-clear-btn" 
+              onClick={() => onSearchChange('')}
+              title="Effacer la recherche"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M18 6 6 18"></path>
+                <path d="m6 6 12 12"></path>
+              </svg>
+            </button>
+          )}
+        </div>
+        {searchTerm && (
+          <div className="search-results-count">
+            {data.length} résultat{data.length !== 1 ? 's' : ''}
+          </div>
+        )}
+      </div>
+
       <div style={{ overflowX: 'auto' }}>
         <table className="vessel-table">
           <thead>
@@ -78,11 +114,20 @@ const VesselTable = ({ data }) => {
               <th>Tonnage</th>
               <th>Cadence</th>
               <th>Efficiency</th>
+              <th>Action</th>
             </tr>
           </thead>
           <tbody>
             {data.map((v, i) => (
-              <tr key={i}>
+              <tr 
+                key={i}
+                onClick={() => onSelectVessel && onSelectVessel(v)}
+                style={{
+                  cursor: 'pointer',
+                  backgroundColor: selectedVessel && selectedVessel.id_navire === v.id_navire ? 'rgba(59, 130, 246, 0.15)' : 'transparent',
+                  transition: 'background-color 0.2s'
+                }}
+              >
                 <td style={{ fontWeight: 500, color: '#f8fafc' }}>{v.vessel_name}</td>
                 <td style={{ textTransform: 'capitalize' }}>{v.cargo_type}</td>
                 <td>{v.total_tonnage.toLocaleString()} t</td>
@@ -91,11 +136,16 @@ const VesselTable = ({ data }) => {
                   <span className={`status-indicator ${getStatusClass(v.efficiency)}`}></span>
                   {v.efficiency}%
                 </td>
+                <td>
+                  <DownloadReportButton token={token} id_navire={v.id_navire} vessel_name={v.vessel_name} />
+                </td>
               </tr>
             ))}
             {data.length === 0 && (
               <tr>
-                <td colSpan="5" style={{ textAlign: 'center', color: '#94a3b8' }}>No active vessels found.</td>
+                <td colSpan="6" style={{ textAlign: 'center', color: '#94a3b8' }}>
+                  {searchTerm ? 'Aucun navire ne correspond à votre recherche.' : 'No active vessels found.'}
+                </td>
               </tr>
             )}
           </tbody>
@@ -105,14 +155,14 @@ const VesselTable = ({ data }) => {
   );
 };
 
-const DischargeChart = ({ data }) => {
-  if (!data || data.length === 0) return null;
-  // Chart the first vessel's daily data
-  const chartData = data[0].daily_data;
+const DischargeChart = ({ vessel }) => {
+  if (!vessel) return null;
+  // Chart the selected vessel's daily data
+  const chartData = vessel.daily_data;
   
   return (
     <div className="card animate-fade-in delay-3">
-      <h2 className="section-title">Discharge Rates: {data[0].vessel_name}</h2>
+      <h2 className="section-title">Discharge Rates: {vessel.vessel_name}</h2>
       <div className="chart-container">
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
@@ -134,6 +184,95 @@ const DischargeChart = ({ data }) => {
       </div>
     </div>
   );
+};
+
+// --- Download Report Button Component ---
+const DownloadReportButton = ({ token, id_navire, vessel_name }) => {
+  const [isDownloading, setIsDownloading] = useState(false);
+
+  const handleDownload = async () => {
+    if (!token || isDownloading) return;
+
+    setIsDownloading(true);
+    try {
+      const res = await fetch(`${API_URL}/api/rapport/telecharger/${id_navire}`, {
+        method: 'GET',
+        headers: {
+          'Authorization': `Bearer ${token}`
+        }
+      });
+
+      if (!res.ok) {
+        const errorData = await res.json().catch(() => ({}));
+        throw new Error(errorData.detail || 'Erreur lors de la génération du rapport');
+      }
+
+      // Create blob and trigger download
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `dossier_${vessel_name.toLowerCase().replace(/\s+/g, '_')}_${new Date().toISOString().split('T')[0]}.docx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Erreur téléchargement rapport:', err);
+      alert('❌ ' + err.message);
+    } finally {
+      setIsDownloading(false);
+    }
+  };
+
+  return (
+    <button
+      className="icon-btn"
+      onClick={handleDownload}
+      disabled={isDownloading}
+      title={`Télécharger le rapport pour ${vessel_name}`}
+    >
+      {isDownloading ? (
+        <span className="download-spinner"></span>
+      ) : (
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="7 10 12 15 17 10"></polyline>
+          <line x1="12" y1="15" x2="12" y2="3"></line>
+        </svg>
+      )}
+    </button>
+  );
+};
+
+// --- Markdown Formatter for Chat ---
+const formatMessage = (text) => {
+  if (!text) return null;
+  return text.split('\n').map((line, i) => {
+    if (!line.trim()) return <div key={i} style={{ height: '0.5rem' }}></div>;
+    
+    // Parse bold
+    const parts = line.split(/(\*\*.*?\*\*)/g);
+    const formattedLine = parts.map((part, j) => {
+      if (part.startsWith('**') && part.endsWith('**')) {
+        return <strong key={j}>{part.substring(2, part.length - 2)}</strong>;
+      }
+      return part;
+    });
+
+    if (line.trim().startsWith('- ') || line.trim().startsWith('• ')) {
+      return <div key={i} style={{ paddingLeft: '1rem', marginBottom: '0.3rem', display: 'flex' }}><span style={{ marginRight: '0.5rem' }}>•</span><div>{formattedLine.map((item, idx) => {
+        if (typeof item === 'string') {
+          if (idx === 0 && (item.startsWith('- ') || item.startsWith('• '))) {
+            return <span key={idx}>{item.substring(2)}</span>;
+          }
+        }
+        return item;
+      })}</div></div>;
+    }
+    
+    return <div key={i} style={{ marginBottom: '0.5rem' }}>{formattedLine}</div>;
+  });
 };
 
 // --- IA Chat Component ---
@@ -223,7 +362,7 @@ const ChatPanel = ({ token }) => {
           {messages.map((msg, idx) => (
             <div key={idx} className={`message-wrapper ${msg.role}`}>
               <div className="message-bubble">
-                {msg.content}
+                {formatMessage(msg.content)}
               </div>
             </div>
           ))}
@@ -262,6 +401,8 @@ const App = () => {
   const [token, setToken] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedVessel, setSelectedVessel] = useState(null);
 
   // Initialize lucide icons
   useEffect(() => {
@@ -318,6 +459,7 @@ const App = () => {
           const simData = simulateDailyData(tonnage, escale.date_debut, escale.date_fin);
           
           processedVessels.push({
+            id_navire: navire.id_navire,
             vessel_name: nom,
             cargo_type: cargoType,
             total_tonnage: tonnage,
@@ -330,6 +472,9 @@ const App = () => {
         }
         
         setVessels(processedVessels);
+        if (processedVessels.length > 0) {
+          setSelectedVessel(processedVessels[0]);
+        }
         setLoading(false);
       } catch (err) {
         console.error("Erreur de chargement des données", err);
@@ -340,6 +485,16 @@ const App = () => {
     
     fetchData();
   }, []);
+
+  // Filter vessels based on search term
+  const filteredVessels = vessels.filter(v => {
+    if (!searchTerm.trim()) return true;
+    const term = searchTerm.toLowerCase();
+    return (
+      v.vessel_name.toLowerCase().includes(term) ||
+      v.cargo_type.toLowerCase().includes(term)
+    );
+  });
 
   if (loading) {
     return (
@@ -371,7 +526,9 @@ const App = () => {
     <div className="dashboard-container">
       <header>
         <h1>Cereal Terminal Analytics</h1>
-        <div className="badge">Live Operations</div>
+        <div className="header-actions">
+          <div className="badge">Live Operations</div>
+        </div>
       </header>
 
       <div className="kpi-grid">
@@ -381,8 +538,15 @@ const App = () => {
       </div>
 
       <div className="content-grid">
-        <VesselTable data={vessels} />
-        <DischargeChart data={vessels} />
+        <VesselTable 
+          data={filteredVessels} 
+          searchTerm={searchTerm} 
+          onSearchChange={setSearchTerm} 
+          token={token}
+          selectedVessel={selectedVessel}
+          onSelectVessel={setSelectedVessel}
+        />
+        <DischargeChart vessel={selectedVessel} />
       </div>
 
       {token && <ChatPanel token={token} />}

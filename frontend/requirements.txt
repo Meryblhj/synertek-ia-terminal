@@ -1,0 +1,12 @@
+# --- Frontend Requirements (CDN Links) ---
+# Ce projet frontend n'utilise pas npm/Node.js.
+# Il s'agit d'une architecture React Vanilla servie directement par le navigateur.
+# Les dépendances ci-dessous sont chargées dynamiquement dans `index.html`.
+
+react@18 (https://unpkg.com/react@18/umd/react.production.min.js)
+react-dom@18 (https://unpkg.com/react-dom@18/umd/react-dom.production.min.js)
+prop-types@15.8.1 (https://unpkg.com/prop-types@15.8.1/prop-types.min.js)
+@babel/standalone (https://unpkg.com/@babel/standalone/babel.min.js)
+recharts@2.1.9 (https://unpkg.com/recharts@2.1.9/umd/Recharts.js)
+lucide-icons (https://unpkg.com/lucide@latest)
+google-fonts-inter (https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700)

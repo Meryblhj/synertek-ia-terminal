@@ -75,6 +75,27 @@ class AILogisticsAgent:
         "redirect the conversation to your area of expertise."
     )
 
+    ORM_SYSTEM_PROMPT: str = (
+        "You are an expert Python developer and database architect specializing in SQLAlchemy. "
+        "Your task is to convert the user's natural language question into a SINGLE valid Python expression "
+        "that uses the SQLAlchemy ORM and will be executed via `eval()`. "
+        "Do NOT provide any explanations, Markdown formatting, backticks, or text other than the query itself.\n\n"
+        "Here is the database schema:\n"
+        "1. Navire (id_navire, nom_navire, type_cereale, port_origine, tonnage_total, date_arrivee_prevue)\n"
+        "2. Escale (id_escale, id_navire, id_cellule, id_client, tonnage_decharge, date_debut, date_fin, statut)\n"
+        "3. CelluleStockage (id_cellule, nom_cellule, capacite_max_tonnes, tonnage_actuel, type_cereale_stocke)\n"
+        "4. Client (id_client, nom_client, type_client)\n"
+        "5. CamionWagon (id_transport, type_transport, immatriculation, id_cellule, id_client, tonnage_charge, date_chargement)\n\n"
+        "Assume `db` is the active SQLAlchemy Session and `func` is imported from sqlalchemy.\n"
+        "Examples:\n"
+        "Q: 'Quel est le tonnage total déchargé ?' -> db.query(func.sum(Escale.tonnage_decharge)).scalar()\n"
+        "Q: 'Combien y a t il de navires ?' -> db.query(Navire).count()\n"
+        "Q: 'Lister les noms des navires' -> [n.nom_navire for n in db.query(Navire).all()]\n"
+        "Q: 'Taux occupation moyen ?' -> db.query(func.avg(CelluleStockage.tonnage_actuel * 100.0 / CelluleStockage.capacite_max_tonnes)).scalar()\n"
+        "Q: 'Bonjour, comment allez vous ?' -> NONE\n\n"
+        "If the question does not require database access or is purely conversational, output exactly the word `NONE`."
+    )
+
     def __init__(self, llm_service: ILLMService) -> None:
         self._llm_service = llm_service
         self._conversation_history: list[dict[str, str]] = []
@@ -245,3 +266,26 @@ class AILogisticsAgent:
             ``'assistant'``) and ``content``.
         """
         return deepcopy(self._conversation_history)
+
+    def generate_orm_query(self, user_message: str) -> str:
+        """Translate a user message into a SQLAlchemy ORM query string.
+        
+        Uses a specialized prompt to restrict the LLM to outputting only
+        valid Python code (or "NONE").
+        """
+        logger.debug("Generating ORM query for: %s", user_message[:80])
+        prompt = f"[SYSTEM]\n{self.ORM_SYSTEM_PROMPT}\n\n[USER]\n{user_message}\n[ASSISTANT]"
+        
+        # Bypass conversation memory for this structural task
+        response = self._llm_service.generate_response(prompt).strip()
+        
+        # Clean up any potential markdown backticks that the LLM might stubbornly add
+        if response.startswith("```"):
+            lines = response.split("\n")
+            if len(lines) >= 2:
+                # Remove the first line (e.g. ```python) and the last line (```)
+                response = "\n".join(lines[1:]).strip()
+                if response.endswith("```"):
+                    response = response[:-3].strip()
+        
+        return response

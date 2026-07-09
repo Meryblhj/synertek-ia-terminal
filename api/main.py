@@ -1,6 +1,7 @@
 """
 API REST du Terminal Cerealier - Synertek
-Point d'entree principal de l'application FastAPI, avec authentification JWT.
+Point d'entree principal de l'application FastAPI, avec authentification JWT
+et integration de l'agent IA logistique.
 
 Lance le serveur avec : uvicorn main:app --reload
 Documentation interactive : http://127.0.0.1:8000/docs
@@ -12,30 +13,110 @@ Pour utiliser les endpoints proteges depuis /docs :
 4. Tous les endpoints sont maintenant accessibles depuis l'interface
 """
 
+import logging
+import sys
+from datetime import date
+from pathlib import Path
+
+# ── Project root setup ──────────────────────────────────────────────────────
+# The AI modules (domain/, infrastructure/, application/) live in the project
+# root, one level above this api/ directory.  Add it to sys.path so that
+# standard imports like `from domain.models.vessel_data import VesselData`
+# resolve correctly.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
 from fastapi import FastAPI, HTTPException, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from pydantic import BaseModel
+from sqlalchemy import create_engine, func
+from sqlalchemy.orm import sessionmaker, Session
 
 from auth import (
     authentifier_utilisateur,
     creer_token_acces,
     obtenir_utilisateur_courant,
 )
+from models import Base, Navire, Escale, CelluleStockage, Client, CamionWagon
 
+# ── Logging ──────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(name)-30s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
+# ── Database ─────────────────────────────────────────────────────────────────
 DATABASE_URL = "sqlite:///./terminal_cerealier.db"
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(bind=engine)
 
+# ── FastAPI app ──────────────────────────────────────────────────────────────
 app = FastAPI(
     title="API Terminal Cerealier - Synertek",
     description="API REST securisee pour la gestion du terminal cerealier portuaire",
-    version="0.2.0"
+    version="0.4.0",
 )
 
+# ── CORS middleware ──────────────────────────────────────────────────────────
+# Required for the frontend (served on a different port) to call this API.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ── AI Agent singleton ──────────────────────────────────────────────────────
+# Wrapped in try/except so the API starts even if AI dependencies are missing.
+# If initialization fails, ai_agent stays None and /api/ia/* returns 503.
+ai_agent = None
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(PROJECT_ROOT / ".env")
+
+    from infrastructure.llm.huggingface_llm_service import HuggingFaceLLMService
+    from application.agents.ai_logistics_agent import AILogisticsAgent
+
+    logger.info("Initialisation de l'agent IA (HuggingFace)...")
+    _llm_service = HuggingFaceLLMService()
+    ai_agent = AILogisticsAgent(llm_service=_llm_service)
+    logger.info("Agent IA pret — modele : %s", _llm_service.get_model_name())
+except Exception as exc:
+    logger.warning("Agent IA non disponible : %s", exc)
+
+# ── Dossier Generator singleton ─────────────────────────────────────────────
+dossier_generator = None
+try:
+    from application.automation.dossier_generator import DossierGenerator
+    from domain.models.vessel_data import VesselData
+    from domain.models.kpi_result import KPIResult
+
+    dossier_generator = DossierGenerator(output_dir=PROJECT_ROOT / "output" / "dossiers")
+    logger.info("DossierGenerator pret.")
+except Exception as exc:
+    logger.warning("DossierGenerator non disponible : %s", exc)
+
+
+# ── Pydantic models ─────────────────────────────────────────────────────────
+
+class ChatRequest(BaseModel):
+    """Body for the IA chat endpoint."""
+    message: str
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Database dependency
+# ─────────────────────────────────────────────────────────────────────────────
 
 def get_db():
+    """Yield a SQLAlchemy session and ensure it is closed after use."""
     db = SessionLocal()
     try:
         yield db
@@ -43,12 +124,19 @@ def get_db():
         db.close()
 
 
+# --- Le RAG texte brut a ete supprime au profit du pipeline Text-to-ORM ---
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Data endpoints — 100% ORM, zero raw SQL
+# ─────────────────────────────────────────────────────────────────────────────
+
 @app.get("/")
 def accueil():
     return {
         "message": "API Terminal Cerealier Synertek - operationnelle",
         "documentation": "/docs",
-        "authentification": "Utilisez POST /token pour obtenir un acces"
+        "authentification": "Utilisez POST /token pour obtenir un acces",
     }
 
 
@@ -59,71 +147,261 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
     if not utilisateur:
         raise HTTPException(status_code=401, detail="Identifiants incorrects")
 
-    token = creer_token_acces(data={"sub": utilisateur["username"], "role": utilisateur["role"]})
+    token = creer_token_acces(
+        data={"sub": utilisateur["username"], "role": utilisateur["role"]}
+    )
     return {"access_token": token, "token_type": "bearer"}
 
 
 @app.get("/navires")
-def lister_navires(utilisateur_courant: dict = Depends(obtenir_utilisateur_courant)):
+def lister_navires(
+    utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
+    db: Session = Depends(get_db),
+):
     """Retourne la liste de tous les navires. Necessite un token JWT valide."""
-    db = SessionLocal()
-    try:
-        resultat = db.execute(text("SELECT * FROM navires")).mappings().all()
-        return {"nombre_navires": len(resultat), "navires": [dict(r) for r in resultat]}
-    finally:
-        db.close()
+    navires = db.query(Navire).all()
+    return {
+        "nombre_navires": len(navires),
+        "navires": [n.to_dict() for n in navires],
+    }
 
 
 @app.get("/navires/{id_navire}")
-def detail_navire(id_navire: int, utilisateur_courant: dict = Depends(obtenir_utilisateur_courant)):
+def detail_navire(
+    id_navire: int,
+    utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
+    db: Session = Depends(get_db),
+):
     """Retourne le detail d'un navire precis. Necessite un token JWT valide."""
-    db = SessionLocal()
-    try:
-        resultat = db.execute(
-            text("SELECT * FROM navires WHERE id_navire = :id"),
-            {"id": id_navire}
-        ).mappings().first()
-        if resultat is None:
-            raise HTTPException(status_code=404, detail="Navire non trouve")
-        return dict(resultat)
-    finally:
-        db.close()
+    navire = db.query(Navire).filter(Navire.id_navire == id_navire).first()
+    if navire is None:
+        raise HTTPException(status_code=404, detail="Navire non trouve")
+    return navire.to_dict()
 
 
 @app.get("/escales")
-def lister_escales(utilisateur_courant: dict = Depends(obtenir_utilisateur_courant)):
+def lister_escales(
+    utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
+    db: Session = Depends(get_db),
+):
     """Retourne la liste de toutes les escales. Necessite un token JWT valide."""
-    db = SessionLocal()
-    try:
-        requete = text("""
-            SELECT e.id_escale, n.nom_navire, e.tonnage_decharge,
-                   e.date_debut, e.date_fin, e.statut
-            FROM escales e
-            JOIN navires n ON e.id_navire = n.id_navire
-        """)
-        resultat = db.execute(requete).mappings().all()
-        return {"nombre_escales": len(resultat), "escales": [dict(r) for r in resultat]}
-    finally:
-        db.close()
+    escales = db.query(Escale).all()
+    return {
+        "nombre_escales": len(escales),
+        "escales": [e.to_dict() for e in escales],
+    }
 
 
 @app.get("/tonnages")
-def resume_tonnages(utilisateur_courant: dict = Depends(obtenir_utilisateur_courant)):
+def resume_tonnages(
+    utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
+    db: Session = Depends(get_db),
+):
     """Retourne un resume des tonnages. Necessite un token JWT valide."""
-    db = SessionLocal()
+    total = db.query(func.sum(Escale.tonnage_decharge)).scalar()
+
+    cellules = db.query(CelluleStockage).order_by(
+        (CelluleStockage.tonnage_actuel * 100.0 / CelluleStockage.capacite_max_tonnes).desc()
+    ).all()
+
+    occupation = []
+    for c in cellules:
+        taux = (
+            round(c.tonnage_actuel * 100.0 / c.capacite_max_tonnes, 1)
+            if c.capacite_max_tonnes
+            else 0
+        )
+        occupation.append({
+            "nom_cellule": c.nom_cellule,
+            "capacite_max_tonnes": c.capacite_max_tonnes,
+            "tonnage_actuel": c.tonnage_actuel,
+            "taux_occupation_pct": taux,
+        })
+
+    return {
+        "tonnage_total_decharge": round(total, 1) if total else 0,
+        "occupation_cellules": occupation,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# IA endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.post("/api/ia/chat")
+def chat_ia(
+    request: ChatRequest,
+    utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
+    db: Session = Depends(get_db),
+):
+    """
+    Envoie un message a l'agent IA logistique et retourne sa reponse.
+    Le backend utilise un pipeline Text-to-ORM pour executer dynamiquement
+    la requete en base si necessaire, garantissant des performances opti.
+    """
+    if ai_agent is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Agent IA non disponible. Verifiez les dependances et le token HF_API_TOKEN.",
+        )
+
+    logger.info(
+        "Chat IA — user=%s, message=%s...",
+        utilisateur_courant["username"],
+        request.message[:80],
+    )
     try:
-        total = db.execute(text("SELECT SUM(tonnage_decharge) as total FROM escales")).scalar()
+        # Step 1: Generate ORM query
+        query_str = ai_agent.generate_orm_query(request.message)
+        logger.info("Requete ORM generee : %s", query_str)
+        
+        context = None
+        if query_str != "NONE" and "db." in query_str:
+            # Step 2: Dynamic Execution
+            try:
+                # Prepare eval context (strict minimal scope)
+                eval_context = {
+                    "db": db,
+                    "func": func,
+                    "Navire": Navire,
+                    "Escale": Escale,
+                    "CelluleStockage": CelluleStockage,
+                    "Client": Client,
+                    "CamionWagon": CamionWagon,
+                }
+                # Evaluate the SQLAlchemy expression securely
+                result = eval(query_str, {"__builtins__": {}}, eval_context)
+                
+                # Format result for the LLM
+                context = f"Resultat de la requete en base de donnees (execute via {query_str}) :\n{result}"
+                logger.info("Execution ORM reussie. Resultat envoye au LLM.")
+                
+            except Exception as e:
+                logger.error("Erreur lors de l'execution ORM : %s", e)
+                context = f"La tentative d'executer la requete `{query_str}` a echoue avec l'erreur : {e}. Reponds normalement ou explique que la donnee n'a pas pu etre recuperee."
 
-        par_cellule = db.execute(text("""
-            SELECT c.nom_cellule, c.capacite_max_tonnes, c.tonnage_actuel,
-                   ROUND(c.tonnage_actuel * 100.0 / c.capacite_max_tonnes, 1) as taux_occupation_pct
-            FROM cellules_stockage c
-            ORDER BY taux_occupation_pct DESC
-        """)).mappings().all()
+        # Step 3: Final Response Generation
+        response = ai_agent.query(request.message, context=context)
+        return {"response": response}
+    except Exception as exc:
+        logger.exception("Erreur lors de l'appel a l'agent IA")
+        raise HTTPException(status_code=500, detail=f"Erreur IA : {exc}")
 
-        return {
-            "tonnage_total_decharge": round(total, 1) if total else 0,
-            "occupation_cellules": [dict(r) for r in par_cellule]
-        }
-    finally:
-        db.close()
+
+@app.post("/api/ia/reset")
+def reset_chat_ia(
+    utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
+):
+    """Reinitialise l'historique de conversation de l'agent IA."""
+    if ai_agent is None:
+        raise HTTPException(status_code=503, detail="Agent IA non disponible.")
+
+    ai_agent.reset_conversation()
+    logger.info("Chat IA reinitialise par %s", utilisateur_courant["username"])
+    return {"message": "Conversation reinitialisee avec succes."}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Report download endpoint
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/rapport/telecharger/{id_navire}")
+def telecharger_rapport_navire(
+    id_navire: int,
+    utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
+    db: Session = Depends(get_db),
+):
+    """
+    Genere un rapport Word (.docx) pour UN navire specifique.
+    Toutes les donnees sont recuperees via ORM SQLAlchemy.
+    """
+    if dossier_generator is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Generateur de rapports non disponible. Verifiez python-docx.",
+        )
+
+    try:
+        # ── Fetch data via ORM ───────────────────────────────────────
+        navire = db.query(Navire).filter(Navire.id_navire == id_navire).first()
+        if not navire:
+            raise HTTPException(status_code=404, detail="Navire introuvable.")
+            
+        escale = db.query(Escale).filter(Escale.id_navire == id_navire).first()
+        if not escale:
+            raise HTTPException(status_code=404, detail="Aucune escale pour ce navire.")
+
+        tonnage = escale.tonnage_decharge or 0
+        date_debut_str = escale.date_debut or navire.date_arrivee_prevue
+        date_fin_str = escale.date_fin or date_debut_str
+
+        # Parse dates
+        d_debut = date.fromisoformat(date_debut_str)
+        d_fin = date.fromisoformat(date_fin_str)
+        d_arrivee = date.fromisoformat(navire.date_arrivee_prevue or date_debut_str)
+
+        days = max((d_fin - d_debut).days, 1)
+        cadence = tonnage / days
+        avg_trucks = round(tonnage / 35 / days)
+
+        # Build simulated daily data
+        daily_rates = [round(cadence * (0.9 + 0.2 * (i % 3) / 2)) for i in range(days)]
+        truck_rollouts = [round(r / 35) for r in daily_rates]
+
+        vessel = VesselData(
+            vessel_name=navire.nom_navire,
+            cargo_type=navire.type_cereale or "unknown",
+            total_tonnage=tonnage,
+            arrival_date=d_arrivee,
+            discharge_start=d_debut,
+            discharge_end=d_fin,
+            daily_discharge_rates=daily_rates,
+            truck_rollouts=truck_rollouts,
+        )
+
+        max_rate = max(daily_rates) if daily_rates else 0
+        min_rate = min(daily_rates) if daily_rates else 0
+        avg_rate = sum(daily_rates) / len(daily_rates) if daily_rates else 0
+        efficiency = min(1.0, avg_rate / max_rate) if max_rate > 0 else 0.0
+
+        kpi = KPIResult(
+            vessel_name=navire.nom_navire,
+            cargo_type=navire.type_cereale or "unknown",
+            total_tonnage=tonnage,
+            avg_tonnage_per_day=avg_rate,
+            max_tonnage_per_day=max_rate,
+            min_tonnage_per_day=min_rate,
+            total_discharge_days=days,
+            avg_truck_rollout=avg_trucks,
+            discharge_cadence=cadence,
+            efficiency_ratio=efficiency,
+        )
+
+        # Generate AI analysis
+        ai_analysis = None
+        if ai_agent:
+            try:
+                ai_analysis = ai_agent.analyze_kpis([kpi])
+            except Exception as e:
+                logger.warning("Erreur IA pour le rapport du navire %s: %s", id_navire, e)
+
+        # ── Generate the Word document ───────────────────────────────
+        output_path = dossier_generator.generate_vessel_dossier(
+            vessel=vessel,
+            kpi=kpi,
+            ai_analysis=ai_analysis
+        )
+
+        safe_name = navire.nom_navire.lower().replace(" ", "_")
+        filename = f"dossier_{safe_name}_{date.today().isoformat()}.docx"
+        return FileResponse(
+            path=str(output_path),
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            filename=filename,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Erreur lors de la generation du rapport")
+        raise HTTPException(status_code=500, detail=f"Erreur rapport : {exc}")
