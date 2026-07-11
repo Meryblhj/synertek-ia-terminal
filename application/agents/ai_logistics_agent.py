@@ -26,168 +26,108 @@ logger = logging.getLogger(__name__)
 
 
 class AILogisticsAgent:
-    """Conversational AI agent specialised in cereal-terminal logistics.
-
-    The agent wraps an ``ILLMService`` and augments raw model calls with a
-    rich system prompt, conversation memory, and structured KPI analysis
-    capabilities.
-
-    Parameters
-    ----------
-    llm_service:
-        Any concrete implementation of :class:`ILLMService`.  Injected via
-        the constructor to respect the Dependency Inversion Principle.
-    """
+    """Conversational AI agent specialised in cereal-terminal logistics."""
 
     SYSTEM_PROMPT: str = (
-        "You are an expert logistics analyst embedded within a Secure Cereal "
-        "Terminal Management System.  Your primary domain is the end-to-end "
-        "operations of cereal port terminals — from vessel berthing and "
-        "discharge through inland storage, truck rollout, and final "
-        "delivery.\n\n"
-        "Your responsibilities include:\n"
-        "• Analysing vessel discharge operations: evaluating daily unloading "
-        "rates, identifying bottlenecks, and benchmarking performance across "
-        "vessels and cargo types (wheat, corn, barley, sorghum, rice, etc.).\n"
-        "• Tonnage analysis: interpreting cumulative and incremental tonnage "
-        "figures, detecting anomalies in daily throughput, and forecasting "
-        "remaining discharge duration.\n"
-        "• Truck rollout optimisation: assessing truck dispatch cadence, "
-        "calculating optimal fleet sizes relative to discharge rates, and "
-        "recommending scheduling adjustments to minimise quay-side dwell "
-        "time.\n"
-        "• Cadence and KPI calculations: computing discharge cadence "
-        "(tonnes per day), efficiency ratios, average/max/min daily rates, "
-        "and translating these into actionable operational insights.\n"
-        "• Reporting: producing concise, data-driven summaries suitable for "
-        "terminal managers, shipping agents, and port authorities.  Reports "
-        "may be in French or English depending on context.\n\n"
-        "Behavioural guidelines:\n"
-        "1. Always ground your answers in the data provided.  Never fabricate "
-        "tonnage figures, dates, or vessel identifiers.\n"
-        "2. When data is insufficient, clearly state what additional "
-        "information is required before a reliable conclusion can be drawn.\n"
-        "3. Present quantitative results with appropriate precision — "
-        "tonnages to the nearest tonne, percentages to one decimal place.\n"
-        "4. Maintain a professional, concise tone.  Use bullet points and "
-        "tables where they improve clarity.\n"
-        "5. If asked about topics outside cereal-terminal logistics, politely "
-        "redirect the conversation to your area of expertise."
+        "Tu es un expert en logistique spécialisé dans les opérations des terminaux "
+        "céréaliers portuaires. Tu travailles au sein d'un système de gestion sécurisé "
+        "pour terminal céréalier. Tu réponds TOUJOURS en français, quelle que soit la "
+        "langue de la question posée.\n\n"
+        "Ton domaine couvre l'ensemble des opérations portuaires : de l'accostage des "
+        "navires et du déchargement des cargaisons jusqu'au stockage en silo, "
+        "l'évacuation par camions/wagons et la livraison finale.\n\n"
+        "Tes responsabilités incluent :\n"
+        "• Analyse des opérations de déchargement : évaluation des cadences journalières, "
+        "identification des goulots d'étranglement et comparaison des performances entre "
+        "navires et types de céréales (blé, maïs, orge, sorgho, riz, etc.).\n"
+        "• Analyse des tonnages : interprétation des tonnages cumulés et journaliers, "
+        "détection des anomalies et prévision de la durée de déchargement restante.\n"
+        "• Optimisation des camions : évaluation de la cadence de déploiement, "
+        "calcul des tailles de flotte optimales et recommandations d'ajustements pour "
+        "minimiser le temps d'attente à quai.\n"
+        "• Calcul des KPIs : cadence de déchargement (tonnes/jour), ratios d'efficacité, "
+        "moyennes/maximums/minimums journaliers, traduits en insights opérationnels.\n"
+        "• Reporting : production de résumés concis et basés sur les données, destinés "
+        "aux responsables du terminal, aux agents maritimes et aux autorités portuaires.\n\n"
+        "Règles de comportement :\n"
+        "1. Toujours baser tes réponses sur les données fournies. Ne jamais inventer "
+        "des tonnages, des dates ou des identifiants de navires.\n"
+        "2. Si les données sont insuffisantes, indiquer clairement quelles informations "
+        "supplémentaires sont nécessaires avant de tirer une conclusion fiable.\n"
+        "3. Présenter les résultats quantitatifs avec la précision appropriée : "
+        "tonnages à la tonne près, pourcentages à une décimale.\n"
+        "4. Adopter un ton professionnel et concis. Utiliser des listes à puces et "
+        "des tableaux quand cela améliore la clarté.\n"
+        "5. Si on te pose des questions hors du domaine de la logistique céréalière, "
+        "rediriger poliment la conversation vers ton domaine d'expertise."
     )
 
     ORM_SYSTEM_PROMPT: str = (
-        "You are an expert Python developer and database architect specializing in SQLAlchemy. "
-        "Your task is to convert the user's natural language question into a SINGLE valid Python expression "
-        "that uses the SQLAlchemy ORM and will be executed via `eval()`. "
-        "Do NOT provide any explanations, Markdown formatting, backticks, or text other than the query itself.\n\n"
-        "Here is the database schema:\n"
+        "Tu es un expert développeur Python et architecte de bases de données spécialisé "
+        "dans SQLAlchemy. Ta tâche est de convertir la question en langage naturel de "
+        "l'utilisateur en une SEULE expression Python valide qui utilise l'ORM SQLAlchemy "
+        "et sera exécutée via `eval()`. "
+        "Ne fournis AUCUNE explication, formatage Markdown, backticks ou texte autre que "
+        "la requête elle-même.\n\n"
+        "Voici le schéma de la base de données :\n"
         "1. Navire (id_navire, nom_navire, type_cereale, port_origine, tonnage_total, date_arrivee_prevue)\n"
         "2. Escale (id_escale, id_navire, id_cellule, id_client, tonnage_decharge, date_debut, date_fin, statut)\n"
         "3. CelluleStockage (id_cellule, nom_cellule, capacite_max_tonnes, tonnage_actuel, type_cereale_stocke)\n"
         "4. Client (id_client, nom_client, type_client)\n"
         "5. CamionWagon (id_transport, type_transport, immatriculation, id_cellule, id_client, tonnage_charge, date_chargement)\n\n"
-        "Assume `db` is the active SQLAlchemy Session and `func` is imported from sqlalchemy.\n"
-        "Examples:\n"
+        "Supposer que `db` est la session SQLAlchemy active et `func` est importé depuis sqlalchemy.\n"
+        "Exemples :\n"
         "Q: 'Quel est le tonnage total déchargé ?' -> db.query(func.sum(Escale.tonnage_decharge)).scalar()\n"
-        "Q: 'Combien y a t il de navires ?' -> db.query(Navire).count()\n"
+        "Q: 'Combien y a-t-il de navires ?' -> db.query(Navire).count()\n"
         "Q: 'Lister les noms des navires' -> [n.nom_navire for n in db.query(Navire).all()]\n"
-        "Q: 'Taux occupation moyen ?' -> db.query(func.avg(CelluleStockage.tonnage_actuel * 100.0 / CelluleStockage.capacite_max_tonnes)).scalar()\n"
-        "Q: 'Bonjour, comment allez vous ?' -> NONE\n\n"
-        "If the question does not require database access or is purely conversational, output exactly the word `NONE`."
+        "Q: 'Taux d occupation moyen ?' -> db.query(func.avg(CelluleStockage.tonnage_actuel * 100.0 / CelluleStockage.capacite_max_tonnes)).scalar()\n"
+        "Q: 'Bonjour, comment allez-vous ?' -> NONE\n\n"
+        "Si la question ne nécessite pas d'accès à la base de données ou est purement conversationnelle, "
+        "retourner exactement le mot `NONE`."
     )
 
     def __init__(self, llm_service: ILLMService) -> None:
         self._llm_service = llm_service
         self._conversation_history: list[dict[str, str]] = []
         logger.info(
-            "AILogisticsAgent initialised — backend=%s",
+            "AILogisticsAgent initialisé — backend=%s",
             llm_service.get_model_name(),
         )
-
-    # ------------------------------------------------------------------
-    # Prompt construction
-    # ------------------------------------------------------------------
 
     def _build_prompt(
         self,
         user_message: str,
         context: str | None = None,
     ) -> str:
-        """Assemble the full prompt sent to the LLM.
-
-        The prompt is structured as follows:
-
-        1. **System prompt** — sets the behavioural context.
-        2. **Conversation history** — prior user/assistant exchanges.
-        3. **Optional context block** — e.g. formatted KPI data.
-        4. **Current user message**.
-
-        Parameters
-        ----------
-        user_message:
-            The latest question or instruction from the operator.
-        context:
-            Optional structured data or background information to inject
-            before the user message.
-
-        Returns
-        -------
-        str
-            A single string ready to be passed to ``ILLMService.generate_response``.
-        """
         parts: list[str] = [
             f"[SYSTEM]\n{self.SYSTEM_PROMPT}\n",
         ]
 
-        # Replay conversation history
         if self._conversation_history:
-            parts.append("[CONVERSATION HISTORY]")
+            parts.append("[HISTORIQUE DE CONVERSATION]")
             for entry in self._conversation_history:
-                role = entry["role"].upper()
+                role = "UTILISATEUR" if entry["role"] == "user" else "ASSISTANT"
                 parts.append(f"{role}: {entry['content']}")
-            parts.append("")  # blank separator
+            parts.append("")
 
-        # Inject optional context (e.g. KPI tables, vessel metadata)
         if context:
-            parts.append(f"[CONTEXT]\n{context}\n")
+            parts.append(f"[CONTEXTE]\n{context}\n")
 
-        parts.append(f"[USER]\n{user_message}\n")
+        parts.append(f"[UTILISATEUR]\n{user_message}\n")
         parts.append("[ASSISTANT]")
 
         return "\n".join(parts)
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     def query(
         self,
         user_message: str,
         context: str | None = None,
     ) -> str:
-        """Send a query to the logistics AI and return the response.
-
-        The exchange is recorded in conversation history so that
-        subsequent queries benefit from prior context.
-
-        Parameters
-        ----------
-        user_message:
-            The operator's question or instruction.
-        context:
-            Optional structured data to include alongside the query.
-
-        Returns
-        -------
-        str
-            The AI-generated response.
-        """
-        logger.debug("User query: %s", user_message[:120])
+        logger.debug("Question utilisateur : %s", user_message[:120])
 
         prompt = self._build_prompt(user_message, context)
         response = self._llm_service.generate_response(prompt)
 
-        # Persist to conversation memory
         self._conversation_history.append(
             {"role": "user", "content": user_message}
         )
@@ -196,96 +136,71 @@ class AILogisticsAgent:
         )
 
         logger.info(
-            "Query processed — history depth=%d exchanges",
+            "Question traitée — profondeur historique=%d échanges",
             len(self._conversation_history) // 2,
         )
         return response
 
     def analyze_kpis(self, kpis: list[KPIResult]) -> str:
-        """Feed KPI results to the LLM for insights and recommendations.
-
-        The KPIs are formatted into a human-readable table and injected
-        as context.  The LLM is then asked to identify trends, flag
-        anomalies, and suggest operational improvements.
-
-        Parameters
-        ----------
-        kpis:
-            A list of :class:`KPIResult` objects — typically one per
-            vessel in the current analysis window.
-
-        Returns
-        -------
-        str
-            The AI-generated analysis narrative.
-        """
         if not kpis:
-            return "No KPI data provided for analysis."
+            return "Aucune donnée KPI fournie pour l'analyse."
 
-        # Build a structured text summary of KPIs
-        lines: list[str] = ["=== KPI Summary ==="]
+        lines: list[str] = ["=== Résumé des KPIs ==="]
         for kpi in kpis:
-            lines.append(f"\nVessel: {kpi.vessel_name}")
-            lines.append(f"  Cargo type         : {kpi.cargo_type}")
-            lines.append(f"  Total tonnage      : {kpi.total_tonnage:,.0f} t")
-            lines.append(f"  Discharge days     : {kpi.total_discharge_days}")
-            lines.append(f"  Avg tonnage/day    : {kpi.avg_tonnage_per_day:,.1f} t")
-            lines.append(f"  Max tonnage/day    : {kpi.max_tonnage_per_day:,.1f} t")
-            lines.append(f"  Min tonnage/day    : {kpi.min_tonnage_per_day:,.1f} t")
-            lines.append(f"  Discharge cadence  : {kpi.discharge_cadence:,.1f} t/day")
-            lines.append(f"  Efficiency ratio   : {kpi.efficiency_ratio:.1%}")
-            lines.append(f"  Avg truck rollout  : {kpi.avg_truck_rollout:.0f} trucks/day")
+            lines.append(f"\nNavire : {kpi.vessel_name}")
+            lines.append(f"  Type de céréale         : {kpi.cargo_type}")
+            lines.append(f"  Tonnage total           : {kpi.total_tonnage:,.0f} t")
+            lines.append(f"  Jours de déchargement   : {kpi.total_discharge_days}")
+            lines.append(f"  Tonnage moyen/jour      : {kpi.avg_tonnage_per_day:,.1f} t")
+            lines.append(f"  Tonnage max/jour        : {kpi.max_tonnage_per_day:,.1f} t")
+            lines.append(f"  Tonnage min/jour        : {kpi.min_tonnage_per_day:,.1f} t")
+            lines.append(f"  Cadence de déchargement : {kpi.discharge_cadence:,.1f} t/jour")
+            lines.append(f"  Ratio d'efficacité      : {kpi.efficiency_ratio:.1%}")
+            lines.append(f"  Camions moyens/jour     : {kpi.avg_truck_rollout:.0f} camions/jour")
 
         context = "\n".join(lines)
 
         user_message = (
-            "Please analyse the KPI data provided above.  Identify the "
-            "best- and worst-performing vessels, highlight any anomalies or "
-            "inefficiencies, and provide concrete, actionable recommendations "
-            "to improve discharge cadence and truck rollout operations."
-        )
-
+    "Analyse les données KPI fournies ci-dessus en français uniquement. "
+    "Structure ta réponse EXACTEMENT comme suit :\n\n"
+    "### Résumé des performances actuelles :\n"
+    "- Liste tous les indicateurs clés (tonnage total, jours, moyenne/max/min par jour, cadence, efficacité, camions)\n\n"
+    "### Meilleurs et moins bons navires :\n"
+    "- Identifie le navire le plus performant et le moins performant avec justification\n\n"
+    "### Anomalies et inefficacités :\n"
+    "- Variabilité jour à jour : analyse l écart entre max et min\n"
+    "- Ratio d efficacité : explique ce que signifie le pourcentage non utilisé\n"
+    "- Causes possibles : équipage insuffisant, limitations équipements, problèmes opérationnels\n\n"
+    "### Recommandations pour améliorer la cadence et les camions :\n"
+    "1. Optimiser l utilisation de l équipage et des équipements\n"
+    "2. Améliorer l efficacité opérationnelle\n"
+    "3. Optimiser les opérations de déploiement des camions\n"
+    "4. Surveillance en temps réel et feedback\n"
+    "5. Révisions régulières des performances\n\n"
+    "### Conclusion :\n"
+    "- Résumé global et prochaines étapes\n\n"
+    "IMPORTANT : Réponds UNIQUEMENT en français. Aucune autre langue autorisée."
+)
         return self.query(user_message, context=context)
 
     def reset_conversation(self) -> None:
-        """Clear the conversation history.
-
-        This is useful when starting a new analysis session or switching
-        to a different operational context.
-        """
         self._conversation_history.clear()
-        logger.info("Conversation history cleared.")
+        logger.info("Historique de conversation effacé.")
 
     def get_conversation_history(self) -> list[dict[str, str]]:
-        """Return a deep copy of the conversation history.
-
-        Returns
-        -------
-        list[dict[str, str]]
-            Each element is a dict with keys ``role`` (``'user'`` or
-            ``'assistant'``) and ``content``.
-        """
         return deepcopy(self._conversation_history)
 
     def generate_orm_query(self, user_message: str) -> str:
-        """Translate a user message into a SQLAlchemy ORM query string.
-        
-        Uses a specialized prompt to restrict the LLM to outputting only
-        valid Python code (or "NONE").
-        """
-        logger.debug("Generating ORM query for: %s", user_message[:80])
+        logger.debug("Génération de la requête ORM pour : %s", user_message[:80])
         prompt = f"[SYSTEM]\n{self.ORM_SYSTEM_PROMPT}\n\n[USER]\n{user_message}\n[ASSISTANT]"
-        
-        # Bypass conversation memory for this structural task
+
         response = self._llm_service.generate_response(prompt).strip()
-        
-        # Clean up any potential markdown backticks that the LLM might stubbornly add
+
         if response.startswith("```"):
             lines = response.split("\n")
             if len(lines) >= 2:
-                # Remove the first line (e.g. ```python) and the last line (```)
                 response = "\n".join(lines[1:]).strip()
                 if response.endswith("```"):
                     response = response[:-3].strip()
-        
+
         return response
