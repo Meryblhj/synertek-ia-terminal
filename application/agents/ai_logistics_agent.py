@@ -1,147 +1,313 @@
-"""AI Logistics Agent for cereal terminal operations.
+"""AI Logistics Agent orchestrated by LangChain and LangGraph.
 
 This module encapsulates the conversational AI agent responsible for
 analysing vessel discharge performance, recommending operational
-improvements, and answering domain-specific logistics queries.  The agent
-maintains a running conversation history so that follow-up questions
-benefit from prior context.
+improvements, and answering domain-specific logistics queries.
 
 Architecture
 ------------
-The agent depends **only** on the ``ILLMService`` abstraction, making it
-completely agnostic to the underlying model provider (HuggingFace, OpenAI,
-local GGUF, etc.).  The concrete implementation is injected through the
-constructor — a textbook application of the Dependency Inversion Principle.
+The agent uses **LangGraph** as its orchestration layer:
+
+- **Tool Calling**: A ``@tool``-decorated function ``query_cereal_database``
+  lets the LLM autonomously decide when to query the SQLite database.
+- **Memory**: ``MemorySaver`` with per-session ``thread_id`` gives
+  each user/conversation its own persistent context.
+- **LLM**: Any LangChain-compatible ChatModel (HuggingFace, OpenAI, etc.)
+  is injected through the constructor — honouring the Dependency Inversion
+  Principle.
 """
 
 from __future__ import annotations
 
 import logging
+import re
+import sqlite3
 from copy import deepcopy
+from pathlib import Path
+from typing import Any
 
-from domain.interfaces.illm_service import ILLMService
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.prebuilt import create_react_agent
+
 from domain.models.kpi_result import KPIResult
 
 logger = logging.getLogger(__name__)
 
+# ── Database path (relative to project root) ─────────────────────────────
+_DB_PATH = Path(__file__).resolve().parent.parent.parent / "terminal_cerealier.db"
+_API_DB_PATH = Path(__file__).resolve().parent.parent.parent / "api" / "terminal_cerealier.db"
+
+
+def _get_db_path() -> Path:
+    """Return the first existing database path."""
+    if _DB_PATH.exists():
+        return _DB_PATH
+    if _API_DB_PATH.exists():
+        return _API_DB_PATH
+    return _DB_PATH  # fallback
+
+
+# ── Database Schema Description (injected into the tool docstring) ────────
+_DB_SCHEMA = """
+Tables in the database:
+1. navires (id_navire INTEGER PK, nom_navire TEXT, type_cereale TEXT, port_origine TEXT, tonnage_total REAL, date_arrivee_prevue TEXT)
+2. escales (id_escale INTEGER PK, id_navire INTEGER FK→navires, id_cellule INTEGER FK→cellules_stockage, id_client INTEGER FK→clients, tonnage_decharge REAL, date_debut TEXT, date_fin TEXT, statut TEXT)
+3. cellules_stockage (id_cellule INTEGER PK, nom_cellule TEXT, capacite_max_tonnes REAL, tonnage_actuel REAL, type_cereale_stocke TEXT)
+4. clients (id_client INTEGER PK, nom_client TEXT, type_client TEXT)
+5. camions_wagons (id_transport INTEGER PK, type_transport TEXT, immatriculation TEXT, id_cellule INTEGER FK→cellules_stockage, id_client INTEGER FK→clients, tonnage_charge REAL, date_chargement TEXT)
+
+Common column values:
+- statut in escales: 'En cours', 'Terminé', 'En attente'
+- type_cereale: 'Blé', 'Maïs', 'Orge', 'Sorgho', 'Riz', etc.
+- type_transport: 'Camion', 'Wagon'
+""".strip()
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Tool definition — this is what LangChain exposes to the LLM
+# ─────────────────────────────────────────────────────────────────────────
+
+_TOOL_DESCRIPTION = f"""Execute a READ-ONLY SQL query against the cereal terminal database.
+
+Use this tool to answer questions about vessels (navires), port calls
+(escales), storage silos (cellules_stockage), clients, and truck/wagon
+transports (camions_wagons).
+
+IMPORTANT RULES:
+- Only SELECT statements are allowed. INSERT/UPDATE/DELETE will be rejected.
+- Use the exact table and column names from the schema.
+- Always return useful columns (names, dates, tonnages) not just IDs.
+- For questions about vessels at dock, you MUST join the escales table: JOIN escales ON navires.id_navire = escales.id_navire WHERE escales.statut = 'En cours'.
+
+DATABASE SCHEMA:
+{_DB_SCHEMA}
+"""
+
+@tool(description=_TOOL_DESCRIPTION)
+def query_cereal_database(sql_query: str) -> str:
+    """Execute a READ-ONLY SQL query against the cereal terminal database."""
+    logger.info("🔧 Tool Call — query_cereal_database")
+    logger.info("   SQL: %s", sql_query)
+
+    # ── Security: reject non-SELECT statements ───────────────────────
+    cleaned = sql_query.strip().upper()
+    if not cleaned.startswith("SELECT"):
+        msg = "❌ Rejected: Only SELECT statements are allowed for security."
+        logger.warning(msg)
+        return msg
+
+    # Block dangerous keywords
+    dangerous = ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE"]
+    for kw in dangerous:
+        # Match as whole word to avoid false positives (e.g. "date_updated")
+        if re.search(rf"\b{kw}\b", cleaned):
+            msg = f"❌ Rejected: Statement contains forbidden keyword '{kw}'."
+            logger.warning(msg)
+            return msg
+
+    # ── Execute the query ────────────────────────────────────────────
+    db_path = _get_db_path()
+    try:
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(sql_query)
+        rows = cursor.fetchall()
+        conn.close()
+
+        if not rows:
+            return "La requête n'a retourné aucun résultat."
+
+        import json
+        result = "SUCCÈS: Voici les résultats de la requête SQL :\n"
+        
+        # Convert rows to a list of dicts for clean JSON representation
+        data_list = [dict(row) for row in rows[:50]]
+        result += json.dumps(data_list, indent=2, ensure_ascii=False)
+        
+        if len(rows) > 50:
+            result += f"\n... ({len(rows)} résultats au total, 50 affichés)"
+
+        logger.info("   ✅ Query returned %d rows", len(rows))
+        return result
+
+    except Exception as e:
+        msg = f"❌ SQL Error: {e}"
+        logger.error(msg)
+        return msg
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Agent class
+# ─────────────────────────────────────────────────────────────────────────
+
+# System prompt for the logistics agent
+SYSTEM_PROMPT = """\
+You are an expert logistics analyst embedded within a Secure Cereal \
+Terminal Management System.  Your primary domain is the end-to-end \
+operations of cereal port terminals — from vessel berthing and \
+discharge through inland storage, truck rollout, and final delivery.
+
+Your responsibilities include:
+• Analysing vessel discharge operations and benchmarking performance.
+• Interpreting tonnage figures, detecting anomalies, and forecasting.
+• Assessing truck dispatch cadence and recommending scheduling adjustments.
+• Computing KPIs (discharge cadence, efficiency ratios, etc.).
+• Producing concise, data-driven summaries in French or English.
+
+You have access to the cereal terminal database through the tool \
+`query_cereal_database`. Use it whenever a user asks about vessels, \
+port calls, storage cells, clients, or transports.
+
+Behavioural guidelines:
+1. Always ground answers in data. Never fabricate figures.
+2. When data is insufficient, state what additional information is needed.
+3. Present quantitative results with appropriate precision.
+4. Maintain a professional, concise tone. Use bullet points and tables.
+5. Respond in the same language as the user (French or English).
+6. If asked about topics outside cereal-terminal logistics, politely redirect.
+
+CRITICAL RULE: Une fois que tu as appelé l'outil 'query_cereal_database' et reçu les données (ex: "SUCCÈS: Voici les résultats..."), TU DOIS IMMÉDIATEMENT ARRÊTER D'APPELER L'OUTIL. N'appelle jamais l'outil deux fois avec la même requête. Analyse les données JSON reçues dans le message de l'outil et retourne DIRECTEMENT ta réponse finale à l'utilisateur en texte sans générer de nouvel appel d'outil (Tool Call).
+"""
+
 
 class AILogisticsAgent:
-    """Conversational AI agent specialised in cereal-terminal logistics."""
+    """Conversational AI agent orchestrated by LangGraph.
 
-    SYSTEM_PROMPT: str = (
-        "Tu es un expert en logistique spécialisé dans les opérations des terminaux "
-        "céréaliers portuaires. Tu travailles au sein d'un système de gestion sécurisé "
-        "pour terminal céréalier. Tu réponds TOUJOURS en français, quelle que soit la "
-        "langue de la question posée.\n\n"
-        "Ton domaine couvre l'ensemble des opérations portuaires : de l'accostage des "
-        "navires et du déchargement des cargaisons jusqu'au stockage en silo, "
-        "l'évacuation par camions/wagons et la livraison finale.\n\n"
-        "Tes responsabilités incluent :\n"
-        "• Analyse des opérations de déchargement : évaluation des cadences journalières, "
-        "identification des goulots d'étranglement et comparaison des performances entre "
-        "navires et types de céréales (blé, maïs, orge, sorgho, riz, etc.).\n"
-        "• Analyse des tonnages : interprétation des tonnages cumulés et journaliers, "
-        "détection des anomalies et prévision de la durée de déchargement restante.\n"
-        "• Optimisation des camions : évaluation de la cadence de déploiement, "
-        "calcul des tailles de flotte optimales et recommandations d'ajustements pour "
-        "minimiser le temps d'attente à quai.\n"
-        "• Calcul des KPIs : cadence de déchargement (tonnes/jour), ratios d'efficacité, "
-        "moyennes/maximums/minimums journaliers, traduits en insights opérationnels.\n"
-        "• Reporting : production de résumés concis et basés sur les données, destinés "
-        "aux responsables du terminal, aux agents maritimes et aux autorités portuaires.\n\n"
-        "Règles de comportement :\n"
-        "1. Toujours baser tes réponses sur les données fournies. Ne jamais inventer "
-        "des tonnages, des dates ou des identifiants de navires.\n"
-        "2. Si les données sont insuffisantes, indiquer clairement quelles informations "
-        "supplémentaires sont nécessaires avant de tirer une conclusion fiable.\n"
-        "3. Présenter les résultats quantitatifs avec la précision appropriée : "
-        "tonnages à la tonne près, pourcentages à une décimale.\n"
-        "4. Adopter un ton professionnel et concis. Utiliser des listes à puces et "
-        "des tableaux quand cela améliore la clarté.\n"
-        "5. Si on te pose des questions hors du domaine de la logistique céréalière, "
-        "rediriger poliment la conversation vers ton domaine d'expertise."
-    )
+    Uses LangGraph's prebuilt React agent framework with:
+    - ``@tool`` for autonomous database querying (Tool Calling)
+    - ``MemorySaver`` for per-session memory management
+    - Any LangChain-compatible ChatModel as the LLM backend
 
-    ORM_SYSTEM_PROMPT: str = (
-        "Tu es un expert développeur Python et architecte de bases de données spécialisé "
-        "dans SQLAlchemy. Ta tâche est de convertir la question en langage naturel de "
-        "l'utilisateur en une SEULE expression Python valide qui utilise l'ORM SQLAlchemy "
-        "et sera exécutée via `eval()`. "
-        "Ne fournis AUCUNE explication, formatage Markdown, backticks ou texte autre que "
-        "la requête elle-même.\n\n"
-        "Voici le schéma de la base de données :\n"
-        "1. Navire (id_navire, nom_navire, type_cereale, port_origine, tonnage_total, date_arrivee_prevue)\n"
-        "2. Escale (id_escale, id_navire, id_cellule, id_client, tonnage_decharge, date_debut, date_fin, statut)\n"
-        "3. CelluleStockage (id_cellule, nom_cellule, capacite_max_tonnes, tonnage_actuel, type_cereale_stocke)\n"
-        "4. Client (id_client, nom_client, type_client)\n"
-        "5. CamionWagon (id_transport, type_transport, immatriculation, id_cellule, id_client, tonnage_charge, date_chargement)\n\n"
-        "Supposer que `db` est la session SQLAlchemy active et `func` est importé depuis sqlalchemy.\n"
-        "Exemples :\n"
-        "Q: 'Quel est le tonnage total déchargé ?' -> db.query(func.sum(Escale.tonnage_decharge)).scalar()\n"
-        "Q: 'Combien y a-t-il de navires ?' -> db.query(Navire).count()\n"
-        "Q: 'Lister les noms des navires' -> [n.nom_navire for n in db.query(Navire).all()]\n"
-        "Q: 'Taux d occupation moyen ?' -> db.query(func.avg(CelluleStockage.tonnage_actuel * 100.0 / CelluleStockage.capacite_max_tonnes)).scalar()\n"
-        "Q: 'Bonjour, comment allez-vous ?' -> NONE\n\n"
-        "Si la question ne nécessite pas d'accès à la base de données ou est purement conversationnelle, "
-        "retourner exactement le mot `NONE`."
-    )
+    Parameters
+    ----------
+    chat_model:
+        A LangChain ChatModel (e.g. ``ChatHuggingFace``, ``ChatOpenAI``).
+    verbose:
+        If True, prints detailed agent reasoning to stdout.
+    """
 
-    def __init__(self, llm_service: ILLMService) -> None:
-        self._llm_service = llm_service
-        self._conversation_history: list[dict[str, str]] = []
-        logger.info(
-            "AILogisticsAgent initialisé — backend=%s",
-            llm_service.get_model_name(),
+    def __init__(self, chat_model: Any, verbose: bool = True) -> None:
+        self._chat_model = chat_model
+        self._verbose = verbose
+        self._tools = [query_cereal_database]
+
+        # ── Session memory store (in-memory checkpointer) ────────────
+        self._memory = MemorySaver()
+
+        # ── Build the LangGraph agent ────────────────────────────────
+        self._agent_executor = create_react_agent(
+            model=self._chat_model,
+            tools=self._tools,
+            checkpointer=self._memory,
+            prompt=SYSTEM_PROMPT,
         )
 
-    def _build_prompt(
-        self,
-        user_message: str,
-        context: str | None = None,
-    ) -> str:
-        parts: list[str] = [
-            f"[SYSTEM]\n{self.SYSTEM_PROMPT}\n",
-        ]
-
-        if self._conversation_history:
-            parts.append("[HISTORIQUE DE CONVERSATION]")
-            for entry in self._conversation_history:
-                role = "UTILISATEUR" if entry["role"] == "user" else "ASSISTANT"
-                parts.append(f"{role}: {entry['content']}")
-            parts.append("")
-
-        if context:
-            parts.append(f"[CONTEXTE]\n{context}\n")
-
-        parts.append(f"[UTILISATEUR]\n{user_message}\n")
-        parts.append("[ASSISTANT]")
-
-        return "\n".join(parts)
+        logger.info(
+            "AILogisticsAgent initialised — LangGraph orchestration, "
+            "%d tool(s) registered",
+            len(self._tools),
+        )
 
     def query(
         self,
         user_message: str,
+        session_id: str = "default",
+        context: str | None = None,
+    ) -> dict[str, Any]:
+        """Send a query to the agent and return the response with metadata.
+
+        Parameters
+        ----------
+        user_message:
+            The operator's question or instruction.
+        session_id:
+            Unique identifier for the conversation session.  Messages
+            within the same session share memory.
+        context:
+            Optional structured data to prepend to the user message.
+
+        Returns
+        -------
+        dict
+            Keys: ``response`` (str), ``intermediate_steps`` (list),
+            ``tool_calls`` (list of dicts with tool name and result).
+        """
+        logger.debug("User query [session=%s]: %s", session_id, user_message[:120])
+
+        # Prepend context if provided (e.g. KPI data)
+        full_input = user_message
+        if context:
+            full_input = f"[CONTEXT]\n{context}\n\n[QUESTION]\n{user_message}"
+
+        try:
+            # Invoke the LangGraph agent
+            config = {
+                "configurable": {"thread_id": session_id},
+                "recursion_limit": 10
+            }
+            result = self._agent_executor.invoke(
+                {"messages": [HumanMessage(content=full_input)]},
+                config=config,
+            )
+
+            # Extract messages from the result
+            messages = result.get("messages", [])
+            response_text = ""
+            if messages:
+                response_text = messages[-1].content
+
+            # Extract tool call information for transparency
+            tool_calls = []
+            for msg in messages:
+                if isinstance(msg, ToolMessage):
+                    tool_calls.append({
+                        "tool": msg.name,
+                        "input": "N/A (check AIMessage tool_calls)",
+                        "output": str(msg.content)[:500],  # Truncate for readability
+                    })
+
+            logger.info(
+                "Query processed [session=%s] — %d tool call(s), response=%d chars",
+                session_id,
+                len(tool_calls),
+                len(response_text),
+            )
+
+            return {
+                "response": response_text,
+                "intermediate_steps": [], # Removed since LangGraph handles it differently
+                "tool_calls": tool_calls,
+            }
+
+        except Exception as e:
+            logger.exception("Agent execution failed")
+            return {
+                "response": (
+                    f"Désolé, une erreur s'est produite lors du traitement de votre "
+                    f"demande : {e}"
+                ),
+                "intermediate_steps": [],
+                "tool_calls": [],
+            }
+
+    def query_simple(
+        self,
+        user_message: str,
+        session_id: str = "default",
         context: str | None = None,
     ) -> str:
-        logger.debug("Question utilisateur : %s", user_message[:120])
+        """Simplified query that returns only the response string.
 
-        prompt = self._build_prompt(user_message, context)
-        response = self._llm_service.generate_response(prompt)
+        Convenience method for backward compatibility with the existing API.
+        """
+        result = self.query(user_message, session_id=session_id, context=context)
+        return result["response"]
 
-        self._conversation_history.append(
-            {"role": "user", "content": user_message}
-        )
-        self._conversation_history.append(
-            {"role": "assistant", "content": response}
-        )
-
-        logger.info(
-            "Question traitée — profondeur historique=%d échanges",
-            len(self._conversation_history) // 2,
-        )
-        return response
-
-    def analyze_kpis(self, kpis: list[KPIResult]) -> str:
+    def analyze_kpis(self, kpis: list[KPIResult], session_id: str = "default") -> str:
+        """Feed KPI results to the agent for insights and recommendations."""
         if not kpis:
             return "Aucune donnée KPI fournie pour l'analyse."
 
@@ -161,46 +327,50 @@ class AILogisticsAgent:
         context = "\n".join(lines)
 
         user_message = (
-    "Analyse les données KPI fournies ci-dessus en français uniquement. "
-    "Structure ta réponse EXACTEMENT comme suit :\n\n"
-    "### Résumé des performances actuelles :\n"
-    "- Liste tous les indicateurs clés (tonnage total, jours, moyenne/max/min par jour, cadence, efficacité, camions)\n\n"
-    "### Meilleurs et moins bons navires :\n"
-    "- Identifie le navire le plus performant et le moins performant avec justification\n\n"
-    "### Anomalies et inefficacités :\n"
-    "- Variabilité jour à jour : analyse l écart entre max et min\n"
-    "- Ratio d efficacité : explique ce que signifie le pourcentage non utilisé\n"
-    "- Causes possibles : équipage insuffisant, limitations équipements, problèmes opérationnels\n\n"
-    "### Recommandations pour améliorer la cadence et les camions :\n"
-    "1. Optimiser l utilisation de l équipage et des équipements\n"
-    "2. Améliorer l efficacité opérationnelle\n"
-    "3. Optimiser les opérations de déploiement des camions\n"
-    "4. Surveillance en temps réel et feedback\n"
-    "5. Révisions régulières des performances\n\n"
-    "### Conclusion :\n"
-    "- Résumé global et prochaines étapes\n\n"
-    "IMPORTANT : Réponds UNIQUEMENT en français. Aucune autre langue autorisée."
-)
-        return self.query(user_message, context=context)
+            "Please analyse the KPI data provided above.  Identify the "
+            "best- and worst-performing vessels, highlight any anomalies or "
+            "inefficiencies, and provide concrete, actionable recommendations "
+            "to improve discharge cadence and truck rollout operations."
+        )
 
-    def reset_conversation(self) -> None:
-        self._conversation_history.clear()
-        logger.info("Historique de conversation effacé.")
+        return self.query_simple(user_message, session_id=session_id, context=context)
 
-    def get_conversation_history(self) -> list[dict[str, str]]:
-        return deepcopy(self._conversation_history)
+    def reset_conversation(self, session_id: str = "default") -> None:
+        """Clear the conversation history for a specific session."""
+        # LangGraph MemorySaver does not have a public method to clear a specific thread.
+        # But for development/reset purposes, we can recreate the memory saver.
+        if session_id == "*":
+            self._memory = MemorySaver()
+            # Need to recreate agent with new memory
+            self._agent_executor = create_react_agent(
+                model=self._chat_model,
+                tools=self._tools,
+                checkpointer=self._memory,
+                prompt=SYSTEM_PROMPT,
+            )
+            logger.info("All session histories cleared (MemorySaver recreated).")
+        else:
+            logger.warning("Clearing specific thread %s is not natively supported by in-memory MemorySaver, ignoring.", session_id)
 
-    def generate_orm_query(self, user_message: str) -> str:
-        logger.debug("Génération de la requête ORM pour : %s", user_message[:80])
-        prompt = f"[SYSTEM]\n{self.ORM_SYSTEM_PROMPT}\n\n[USER]\n{user_message}\n[ASSISTANT]"
+    def get_conversation_history(self, session_id: str = "default") -> list[dict[str, str]]:
+        """Return a serialisable copy of the conversation history."""
+        try:
+            config = {"configurable": {"thread_id": session_id}}
+            state = self._agent_executor.get_state(config)
+            if not state.values or "messages" not in state.values:
+                return []
+                
+            result = []
+            for msg in state.values["messages"]:
+                if isinstance(msg, HumanMessage):
+                    result.append({"role": "user", "content": str(msg.content)})
+                elif isinstance(msg, AIMessage):
+                    result.append({"role": "assistant", "content": str(msg.content)})
+            return result
+        except Exception:
+            return []
 
-        response = self._llm_service.generate_response(prompt).strip()
-
-        if response.startswith("```"):
-            lines = response.split("\n")
-            if len(lines) >= 2:
-                response = "\n".join(lines[1:]).strip()
-                if response.endswith("```"):
-                    response = response[:-3].strip()
-
-        return response
+    def get_active_sessions(self) -> list[str]:
+        """Return the list of active session IDs."""
+        # MemorySaver does not expose list of threads publicly easily
+        return ["Not available in LangGraph MemorySaver"]

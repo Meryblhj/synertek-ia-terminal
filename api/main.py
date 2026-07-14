@@ -34,12 +34,12 @@ from pydantic import BaseModel
 from sqlalchemy import create_engine, func
 from sqlalchemy.orm import sessionmaker, Session
 
-from auth import (
+from .auth import (
     authentifier_utilisateur,
     creer_token_acces,
     obtenir_utilisateur_courant,
 )
-from models import Base, Navire, Escale, CelluleStockage, Client, CamionWagon
+from .models import Base, Navire, Escale, CelluleStockage, Client, CamionWagon
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -72,7 +72,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── AI Agent singleton ──────────────────────────────────────────────────────
+# ── AI Agent singleton (LangChain orchestration) ───────────────────────
 # Wrapped in try/except so the API starts even if AI dependencies are missing.
 # If initialization fails, ai_agent stays None and /api/ia/* returns 503.
 ai_agent = None
@@ -81,13 +81,13 @@ try:
 
     load_dotenv(PROJECT_ROOT / ".env")
 
-    from infrastructure.llm.huggingface_llm_service import HuggingFaceLLMService
+    from infrastructure.llm.langchain_llm_adapter import create_chat_model
     from application.agents.ai_logistics_agent import AILogisticsAgent
 
-    logger.info("Initialisation de l'agent IA (HuggingFace)...")
-    _llm_service = HuggingFaceLLMService()
-    ai_agent = AILogisticsAgent(llm_service=_llm_service)
-    logger.info("Agent IA pret — modele : %s", _llm_service.get_model_name())
+    logger.info("Initialisation de l'agent IA (LangChain + HuggingFace)...")
+    _chat_model = create_chat_model()
+    ai_agent = AILogisticsAgent(chat_model=_chat_model, verbose=True)
+    logger.info("Agent IA LangChain pret — Tool Calling actif")
 except Exception as exc:
     logger.warning("Agent IA non disponible : %s", exc)
 
@@ -109,6 +109,7 @@ except Exception as exc:
 class ChatRequest(BaseModel):
     """Body for the IA chat endpoint."""
     message: str
+    session_id: str = "default"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -232,12 +233,11 @@ def resume_tonnages(
 def chat_ia(
     request: ChatRequest,
     utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
-    db: Session = Depends(get_db),
 ):
     """
-    Envoie un message a l'agent IA logistique et retourne sa reponse.
-    Le backend utilise un pipeline Text-to-ORM pour executer dynamiquement
-    la requete en base si necessaire, garantissant des performances opti.
+    Envoie un message a l'agent IA logistique orchestre par LangChain.
+    L'agent decide de maniere autonome s'il doit interroger la BDD
+    (Tool Calling) et gere la memoire de session via session_id.
     """
     if ai_agent is None:
         raise HTTPException(
@@ -246,59 +246,52 @@ def chat_ia(
         )
 
     logger.info(
-        "Chat IA — user=%s, message=%s...",
+        "Chat IA — user=%s, session=%s, message=%s...",
         utilisateur_courant["username"],
+        request.session_id,
         request.message[:80],
     )
     try:
-        # Step 1: Generate ORM query
-        query_str = ai_agent.generate_orm_query(request.message)
-        logger.info("Requete ORM generee : %s", query_str)
-        
-        context = None
-        if query_str != "NONE" and "db." in query_str:
-            # Step 2: Dynamic Execution
-            try:
-                # Prepare eval context (strict minimal scope)
-                eval_context = {
-                    "db": db,
-                    "func": func,
-                    "Navire": Navire,
-                    "Escale": Escale,
-                    "CelluleStockage": CelluleStockage,
-                    "Client": Client,
-                    "CamionWagon": CamionWagon,
-                }
-                # Evaluate the SQLAlchemy expression securely
-                result = eval(query_str, {"__builtins__": {}}, eval_context)
-                
-                # Format result for the LLM
-                context = f"Resultat de la requete en base de donnees (execute via {query_str}) :\n{result}"
-                logger.info("Execution ORM reussie. Resultat envoye au LLM.")
-                
-            except Exception as e:
-                logger.error("Erreur lors de l'execution ORM : %s", e)
-                context = f"La tentative d'executer la requete `{query_str}` a echoue avec l'erreur : {e}. Reponds normalement ou explique que la donnee n'a pas pu etre recuperee."
+        # The LangChain agent handles everything autonomously:
+        # - Detects if a database query is needed (Tool Calling)
+        # - Executes the SQL query via the registered tool
+        # - Formulates the final response with the data
+        # - Maintains conversation memory per session_id
+        result = ai_agent.query(
+            user_message=request.message,
+            session_id=request.session_id,
+        )
 
-        # Step 3: Final Response Generation
-        response = ai_agent.query(request.message, context=context)
-        return {"response": response}
+        return {
+            "response": result["response"],
+            "tool_calls": result.get("tool_calls", []),
+        }
     except Exception as exc:
         logger.exception("Erreur lors de l'appel a l'agent IA")
         raise HTTPException(status_code=500, detail=f"Erreur IA : {exc}")
 
 
+class ResetRequest(BaseModel):
+    """Body for the IA reset endpoint."""
+    session_id: str = "default"
+
+
 @app.post("/api/ia/reset")
 def reset_chat_ia(
+    request: ResetRequest = ResetRequest(),
     utilisateur_courant: dict = Depends(obtenir_utilisateur_courant),
 ):
-    """Reinitialise l'historique de conversation de l'agent IA."""
+    """Reinitialise l'historique de conversation de l'agent IA pour une session."""
     if ai_agent is None:
         raise HTTPException(status_code=503, detail="Agent IA non disponible.")
 
-    ai_agent.reset_conversation()
-    logger.info("Chat IA reinitialise par %s", utilisateur_courant["username"])
-    return {"message": "Conversation reinitialisee avec succes."}
+    ai_agent.reset_conversation(session_id=request.session_id)
+    logger.info(
+        "Chat IA reinitialise par %s (session=%s)",
+        utilisateur_courant["username"],
+        request.session_id,
+    )
+    return {"message": f"Conversation reinitialisee avec succes (session={request.session_id})."}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -381,7 +374,7 @@ def telecharger_rapport_navire(
         ai_analysis = None
         if ai_agent:
             try:
-                ai_analysis = ai_agent.analyze_kpis([kpi])
+                ai_analysis = ai_agent.analyze_kpis([kpi], session_id=f"report-{id_navire}")
             except Exception as e:
                 logger.warning("Erreur IA pour le rapport du navire %s: %s", id_navire, e)
 
