@@ -283,6 +283,8 @@ const ChatPanel = ({ token }) => {
   ]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  // Generate a unique session ID for this browser tab
+  const [sessionId] = useState(`web-session-${Date.now()}`);
   const messagesEndRef = useRef(null);
 
   const scrollToBottom = () => {
@@ -310,7 +312,10 @@ const ChatPanel = ({ token }) => {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ message: userMessage })
+        body: JSON.stringify({ 
+          message: userMessage,
+          session_id: sessionId
+        })
       });
       
       if (!res.ok) throw new Error('Erreur API IA');

@@ -8,10 +8,12 @@ python-dotenv>=1.0.0
 sqlalchemy>=2.0.0
 pyodbc>=5.0.0  # Pour la future migration vers SQL Server
 
-# --- AI & LLM (Text-to-ORM & Chatbot) ---
+# --- AI & LLM (LangChain Agent + Tool Calling) ---
 huggingface-hub>=0.23.0
 langchain>=0.2.0
 langchain-community>=0.2.0
+langchain-huggingface>=0.1.0
+langgraph>=0.2.0
 
 # --- Reporting (Word generation) ---
 python-docx>=1.1.0
