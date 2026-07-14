@@ -396,6 +396,9 @@ const ChatPanel = ({ token }) => {
 
 // --- Main App ---
 
+// Refresh interval for polling (30 seconds)
+const POLLING_INTERVAL_MS = 30000;
+
 const App = () => {
   const [vessels, setVessels] = useState([]);
   const [token, setToken] = useState(null);
@@ -403,6 +406,11 @@ const App = () => {
   const [error, setError] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedVessel, setSelectedVessel] = useState(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState(null);
+
+  const tokenRef = useRef(null);
+  const selectedVesselIdRef = useRef(null);
 
   // Initialize lucide icons
   useEffect(() => {
@@ -412,78 +420,131 @@ const App = () => {
   });
 
   useEffect(() => {
-    const fetchData = async () => {
-      try {
+    selectedVesselIdRef.current = selectedVessel ? selectedVessel.id_navire : null;
+  }, [selectedVessel]);
+
+  const authenticate = async () => {
+    const formData = new URLSearchParams();
+    formData.append('username', CREDENTIALS.username);
+    formData.append('password', CREDENTIALS.password);
+
+    const authRes = await fetch(`${API_URL}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: formData
+    });
+
+    if (!authRes.ok) throw new Error('Authentification échouée');
+    const authData = await authRes.json();
+    return authData.access_token;
+  };
+
+  const fetchVessels = async (jwt) => {
+    const authHeaders = { 'Authorization': `Bearer ${jwt}` };
+
+    const naviresRes = await fetch(`${API_URL}/navires`, { headers: authHeaders });
+    if (naviresRes.status === 401) throw new Error('EXPIRED_TOKEN');
+    const naviresData = await naviresRes.json();
+
+    const escalesRes = await fetch(`${API_URL}/escales`, { headers: authHeaders });
+    if (escalesRes.status === 401) throw new Error('EXPIRED_TOKEN');
+    const escalesData = await escalesRes.json();
+
+    const escalesByNavire = {};
+    escalesData.escales.forEach(e => { escalesByNavire[e.nom_navire] = e; });
+
+    const processedVessels = [];
+
+    for (const navire of naviresData.navires) {
+      const nom = navire.nom_navire;
+      const escale = escalesByNavire[nom];
+      if (!escale) continue;
+
+      const tonnage = escale.tonnage_decharge;
+      const cargoType = TRADUCTION_CEREALES[navire.type_cereale] || navire.type_cereale;
+
+      const simData = simulateDailyData(tonnage, escale.date_debut, escale.date_fin);
+
+      processedVessels.push({
+        id_navire: navire.id_navire,
+        vessel_name: nom,
+        cargo_type: cargoType,
+        total_tonnage: tonnage,
+        discharge_days: simData.days,
+        cadence: simData.cadence,
+        efficiency: parseFloat(simData.efficiency),
+        truck_rollout: simData.avgTrucks,
+        daily_data: simData.dailyData
+      });
+    }
+
+    return processedVessels;
+  };
+
+  const loadData = async (isInitialLoad) => {
+    try {
+      if (isInitialLoad) {
         setLoading(true);
-        
-        // 1. Authenticate
-        const formData = new URLSearchParams();
-        formData.append('username', CREDENTIALS.username);
-        formData.append('password', CREDENTIALS.password);
-        
-        const authRes = await fetch(`${API_URL}/token`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: formData
-        });
-        
-        if (!authRes.ok) throw new Error('Authentification échouée');
-        const authData = await authRes.json();
-        const jwt = authData.access_token;
-        setToken(jwt);
-        
-        const authHeaders = { 'Authorization': `Bearer ${jwt}` };
-        
-        // 2. Fetch Navires
-        const naviresRes = await fetch(`${API_URL}/navires`, { headers: authHeaders });
-        const naviresData = await naviresRes.json();
-        
-        // 3. Fetch Escales
-        const escalesRes = await fetch(`${API_URL}/escales`, { headers: authHeaders });
-        const escalesData = await escalesRes.json();
-        
-        // 4. Merge data
-        const escalesByNavire = {};
-        escalesData.escales.forEach(e => { escalesByNavire[e.nom_navire] = e; });
-        
-        const processedVessels = [];
-        
-        for (const navire of naviresData.navires) {
-          const nom = navire.nom_navire;
-          const escale = escalesByNavire[nom];
-          if (!escale) continue;
-          
-          const tonnage = escale.tonnage_decharge;
-          const cargoType = TRADUCTION_CEREALES[navire.type_cereale] || navire.type_cereale;
-          
-          const simData = simulateDailyData(tonnage, escale.date_debut, escale.date_fin);
-          
-          processedVessels.push({
-            id_navire: navire.id_navire,
-            vessel_name: nom,
-            cargo_type: cargoType,
-            total_tonnage: tonnage,
-            discharge_days: simData.days,
-            cadence: simData.cadence,
-            efficiency: parseFloat(simData.efficiency),
-            truck_rollout: simData.avgTrucks,
-            daily_data: simData.dailyData
-          });
-        }
-        
-        setVessels(processedVessels);
-        if (processedVessels.length > 0) {
-          setSelectedVessel(processedVessels[0]);
-        }
-        setLoading(false);
-      } catch (err) {
-        console.error("Erreur de chargement des données", err);
-        setError(err.message);
-        setLoading(false);
+      } else {
+        setIsRefreshing(true);
       }
-    };
-    
-    fetchData();
+
+      let jwt = tokenRef.current;
+      if (!jwt) {
+        jwt = await authenticate();
+        tokenRef.current = jwt;
+        setToken(jwt);
+      }
+
+      let processedVessels;
+      try {
+        processedVessels = await fetchVessels(jwt);
+      } catch (err) {
+        if (err.message === 'EXPIRED_TOKEN') {
+          jwt = await authenticate();
+          tokenRef.current = jwt;
+          setToken(jwt);
+          processedVessels = await fetchVessels(jwt);
+        } else {
+          throw err;
+        }
+      }
+
+      setVessels(processedVessels);
+
+      if (processedVessels.length > 0) {
+        const stillSelected = processedVessels.find(
+          v => v.id_navire === selectedVesselIdRef.current
+        );
+        setSelectedVessel(stillSelected || processedVessels[0]);
+      } else {
+        setSelectedVessel(null);
+      }
+
+      setLastUpdated(new Date());
+      setError(null);
+    } catch (err) {
+      console.error("Erreur de chargement des données", err);
+      if (isInitialLoad) {
+        setError(err.message);
+      }
+    } finally {
+      if (isInitialLoad) {
+        setLoading(false);
+      } else {
+        setIsRefreshing(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    loadData(true);
+
+    const intervalId = setInterval(() => {
+      loadData(false);
+    }, POLLING_INTERVAL_MS);
+
+    return () => clearInterval(intervalId);
   }, []);
 
   // Filter vessels based on search term
@@ -524,10 +585,27 @@ const App = () => {
 
   return (
     <div className="dashboard-container">
-      <header>
+     <header>
         <h1>Cereal Terminal Analytics</h1>
         <div className="header-actions">
-          <div className="badge">Live Operations</div>
+          <div className="badge" title="Rafraîchissement automatique toutes les 30 secondes">
+            <span
+              style={{
+                display: 'inline-block',
+                width: '8px',
+                height: '8px',
+                borderRadius: '50%',
+                backgroundColor: '#22c55e',
+                marginRight: '6px',
+                animation: isRefreshing ? 'pulse 1s infinite' : 'none'
+              }}
+            ></span>
+            {isRefreshing
+              ? 'Mise à jour...'
+              : lastUpdated
+                ? `Auto-refresh (30s) · ${lastUpdated.toLocaleTimeString()}`
+                : 'Live Operations'}
+          </div>
         </div>
       </header>
 

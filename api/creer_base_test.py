@@ -1,11 +1,5 @@
-"""
-Script de creation de la base de donnees fictive pour le terminal cerealier.
-Genere une base SQLite avec des donnees realistes adaptees au vocabulaire Synertek :
-navires, escales, cellules de stockage, camions/wagons, tonnages.
 
-Usage : python creer_base_test.py
-Resultat : un fichier terminal_cerealier.db pret a etre utilise par l'API FastAPI.
-"""
+
 
 import sqlite3
 import random
