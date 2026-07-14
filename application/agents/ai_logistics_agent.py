@@ -211,10 +211,6 @@ class AILogisticsAgent:
             len(self._tools),
         )
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
     def query(
         self,
         user_message: str,
@@ -313,21 +309,20 @@ class AILogisticsAgent:
     def analyze_kpis(self, kpis: list[KPIResult], session_id: str = "default") -> str:
         """Feed KPI results to the agent for insights and recommendations."""
         if not kpis:
-            return "No KPI data provided for analysis."
+            return "Aucune donnée KPI fournie pour l'analyse."
 
-        # Build a structured text summary of KPIs
-        lines: list[str] = ["=== KPI Summary ==="]
+        lines: list[str] = ["=== Résumé des KPIs ==="]
         for kpi in kpis:
-            lines.append(f"\nVessel: {kpi.vessel_name}")
-            lines.append(f"  Cargo type         : {kpi.cargo_type}")
-            lines.append(f"  Total tonnage      : {kpi.total_tonnage:,.0f} t")
-            lines.append(f"  Discharge days     : {kpi.total_discharge_days}")
-            lines.append(f"  Avg tonnage/day    : {kpi.avg_tonnage_per_day:,.1f} t")
-            lines.append(f"  Max tonnage/day    : {kpi.max_tonnage_per_day:,.1f} t")
-            lines.append(f"  Min tonnage/day    : {kpi.min_tonnage_per_day:,.1f} t")
-            lines.append(f"  Discharge cadence  : {kpi.discharge_cadence:,.1f} t/day")
-            lines.append(f"  Efficiency ratio   : {kpi.efficiency_ratio:.1%}")
-            lines.append(f"  Avg truck rollout  : {kpi.avg_truck_rollout:.0f} trucks/day")
+            lines.append(f"\nNavire : {kpi.vessel_name}")
+            lines.append(f"  Type de céréale         : {kpi.cargo_type}")
+            lines.append(f"  Tonnage total           : {kpi.total_tonnage:,.0f} t")
+            lines.append(f"  Jours de déchargement   : {kpi.total_discharge_days}")
+            lines.append(f"  Tonnage moyen/jour      : {kpi.avg_tonnage_per_day:,.1f} t")
+            lines.append(f"  Tonnage max/jour        : {kpi.max_tonnage_per_day:,.1f} t")
+            lines.append(f"  Tonnage min/jour        : {kpi.min_tonnage_per_day:,.1f} t")
+            lines.append(f"  Cadence de déchargement : {kpi.discharge_cadence:,.1f} t/jour")
+            lines.append(f"  Ratio d'efficacité      : {kpi.efficiency_ratio:.1%}")
+            lines.append(f"  Camions moyens/jour     : {kpi.avg_truck_rollout:.0f} camions/jour")
 
         context = "\n".join(lines)
 
