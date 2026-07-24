@@ -28,8 +28,8 @@ from domain.models.vessel_data import VesselData
 from domain.models.kpi_result import KPIResult
 
 # ── Infrastructure Layer ─────────────────────────────────────────────────────
-from infrastructure.llm.huggingface_llm_service import HuggingFaceLLMService
-from infrastructure.llm.openai_llm_service import OpenAILLMService
+from infrastructure.llm.langchain_llm_adapter import create_chat_model
+from typing import Any
 
 # ── Application Layer ────────────────────────────────────────────────────────
 from application.agents.ai_logistics_agent import AILogisticsAgent
@@ -50,39 +50,31 @@ class DIContainer:
     Lightweight Dependency Injection container.
 
     Centralizes object creation and wiring so that upper layers
-    never instantiate their own dependencies.  Switching from
-    HuggingFace to OpenAI is a single-line change here — no other
-    file in the project needs to be touched.
+    never instantiate their own dependencies.
     """
 
-    def __init__(self, llm_provider: str = "huggingface") -> None:
+    def __init__(self, llm_provider: str = "groq") -> None:
         self._llm_provider = llm_provider
         self._logger = logging.getLogger(self.__class__.__name__)
 
     # ── Factory: LLM Service ─────────────────────────────────────────────
-    def create_llm_service(self) -> ILLMService:
+    def create_chat_model(self) -> Any:
         """
-        Factory method — returns the configured LLM service implementation.
-
-        Change ``llm_provider`` to ``"openai"`` to switch providers
-        without modifying any consumer code.
+        Factory method — returns the configured ChatModel implementation.
         """
-        if self._llm_provider == "huggingface":
-            self._logger.info("Initializing HuggingFace LLM service.")
-            return HuggingFaceLLMService()
-        elif self._llm_provider == "openai":
-            self._logger.info("Initializing OpenAI LLM service.")
-            return OpenAILLMService()
+        if self._llm_provider == "groq":
+            self._logger.info("Initializing Groq ChatModel service.")
+            return create_chat_model()
         else:
             raise ValueError(
                 f"Unknown LLM provider: '{self._llm_provider}'. "
-                f"Supported: 'huggingface', 'openai'."
+                f"Supported: 'groq'."
             )
 
     # ── Factory: Agent ───────────────────────────────────────────────────
-    def create_agent(self, llm_service: ILLMService) -> AILogisticsAgent:
-        """Create the logistics agent with its LLM dependency injected."""
-        return AILogisticsAgent(llm_service=llm_service)
+    def create_agent(self, chat_model: Any) -> AILogisticsAgent:
+        """Create the logistics agent with its ChatModel dependency injected."""
+        return AILogisticsAgent(chat_model=chat_model)
 
     # ── Factory: Analytics ───────────────────────────────────────────────
     def create_analyzer(self) -> CadenceAnalyzer:
@@ -248,16 +240,15 @@ def main() -> None:
     logger.info("=" * 72)
 
     # ── 1. Dependency Injection Container ────────────────────────────────
-    #  Change "huggingface" → "openai" to swap LLM providers.
-    container = DIContainer(llm_provider="huggingface")
+    container = DIContainer(llm_provider="groq")
 
-    llm_service: ILLMService = container.create_llm_service()
-    agent: AILogisticsAgent = container.create_agent(llm_service)
+    chat_model = container.create_chat_model()
+    agent: AILogisticsAgent = container.create_agent(chat_model)
     analyzer: CadenceAnalyzer = container.create_analyzer()
     dossier_gen: DossierGenerator = container.create_dossier_generator()
     visualizer: DashboardVisualizer = container.create_visualizer()
 
-    logger.info("Active LLM provider: %s", llm_service.get_model_name())
+    logger.info("Active LLM provider: Groq (via LangChain)")
 
     # ── 2. Analytics Pipeline ────────────────────────────────────────────
     vessels, kpis, chart_paths = run_analytics_pipeline(analyzer, visualizer)

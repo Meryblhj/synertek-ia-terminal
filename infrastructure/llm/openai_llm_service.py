@@ -30,7 +30,7 @@ from dotenv import load_dotenv
 
 from domain.interfaces.illm_service import ILLMService
 
-load_dotenv()
+load_dotenv(override=True)
 
 logger = logging.getLogger(__name__)
 

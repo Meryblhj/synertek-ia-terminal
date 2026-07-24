@@ -15,6 +15,7 @@ Pour utiliser les endpoints proteges depuis /docs :
 
 import logging
 import sys
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import date
 from pathlib import Path
 
@@ -79,12 +80,12 @@ ai_agent = None
 try:
     from dotenv import load_dotenv
 
-    load_dotenv(PROJECT_ROOT / ".env")
+    load_dotenv(PROJECT_ROOT / ".env", override=True)
 
     from infrastructure.llm.langchain_llm_adapter import create_chat_model
     from application.agents.ai_logistics_agent import AILogisticsAgent
 
-    logger.info("Initialisation de l'agent IA (LangChain + HuggingFace)...")
+    logger.info("Initialisation de l'agent IA (LangChain + Groq)...")
     _chat_model = create_chat_model()
     ai_agent = AILogisticsAgent(chat_model=_chat_model, verbose=True)
     logger.info("Agent IA LangChain pret — Tool Calling actif")
@@ -242,7 +243,7 @@ def chat_ia(
     if ai_agent is None:
         raise HTTPException(
             status_code=503,
-            detail="Agent IA non disponible. Verifiez les dependances et le token HF_API_TOKEN.",
+            detail="Agent IA non disponible. Verifiez les dependances et le token GROQ_API_KEY.",
         )
 
     logger.info(
@@ -257,15 +258,40 @@ def chat_ia(
         # - Executes the SQL query via the registered tool
         # - Formulates the final response with the data
         # - Maintains conversation memory per session_id
-        result = ai_agent.query(
-            user_message=request.message,
-            session_id=request.session_id,
-        )
+        #
+        # Wrapped in a thread-pool with a 180 s timeout so the frontend
+        # gets a clean 504 instead of an indefinite hang when the LLM
+        # provider is slow (cold-start, queue, retries).
+        AI_CHAT_TIMEOUT = 180  # seconds
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                ai_agent.query,
+                user_message=request.message,
+                session_id=request.session_id,
+            )
+            try:
+                result = future.result(timeout=AI_CHAT_TIMEOUT)
+            except FuturesTimeoutError:
+                logger.error(
+                    "Agent IA timeout after %ds — session=%s",
+                    AI_CHAT_TIMEOUT,
+                    request.session_id,
+                )
+                raise HTTPException(
+                    status_code=504,
+                    detail=(
+                        f"L'agent IA n'a pas répondu dans le délai imparti "
+                        f"({AI_CHAT_TIMEOUT}s).  Veuillez réessayer."
+                    ),
+                )
 
         return {
             "response": result["response"],
             "tool_calls": result.get("tool_calls", []),
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Erreur lors de l'appel a l'agent IA")
         raise HTTPException(status_code=500, detail=f"Erreur IA : {exc}")

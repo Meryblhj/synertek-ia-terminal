@@ -12,7 +12,7 @@ The agent uses **LangGraph** as its orchestration layer:
   lets the LLM autonomously decide when to query the SQLite database.
 - **Memory**: ``MemorySaver`` with per-session ``thread_id`` gives
   each user/conversation its own persistent context.
-- **LLM**: Any LangChain-compatible ChatModel (HuggingFace, OpenAI, etc.)
+- **LLM**: Any LangChain-compatible ChatModel (e.g. Groq, OpenAI, etc.)
   is injected through the constructor — honouring the Dependency Inversion
   Principle.
 """
@@ -79,7 +79,7 @@ IMPORTANT RULES:
 - Only SELECT statements are allowed. INSERT/UPDATE/DELETE will be rejected.
 - Use the exact table and column names from the schema.
 - Always return useful columns (names, dates, tonnages) not just IDs.
-- For questions about vessels at dock, you MUST join the escales table: JOIN escales ON navires.id_navire = escales.id_navire WHERE escales.statut = 'En cours'.
+- For questions about vessels at dock, you MUST join the escales table: JOIN escales ON navires.id_navire = escales.id_navire WHERE escales.statut IN ('En cours', 'À quai', 'En déchargement').
 
 DATABASE SCHEMA:
 {_DB_SCHEMA}
@@ -88,6 +88,8 @@ DATABASE SCHEMA:
 @tool(description=_TOOL_DESCRIPTION)
 def query_cereal_database(sql_query: str) -> str:
     """Execute a READ-ONLY SQL query against the cereal terminal database."""
+    import json
+
     logger.info("🔧 Tool Call — query_cereal_database")
     logger.info("   SQL: %s", sql_query)
 
@@ -107,35 +109,41 @@ def query_cereal_database(sql_query: str) -> str:
             logger.warning(msg)
             return msg
 
-    # ── Execute the query ────────────────────────────────────────────
+    # ── Execute the query with timeout & robust error handling ────────
     db_path = _get_db_path()
     try:
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute(sql_query)
-        rows = cursor.fetchall()
-        conn.close()
+        with sqlite3.connect(str(db_path), timeout=10) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(sql_query)
+            rows = cursor.fetchall()
 
         if not rows:
             return "La requête n'a retourné aucun résultat."
 
-        import json
         result = "SUCCÈS: Voici les résultats de la requête SQL :\n"
-        
+
         # Convert rows to a list of dicts for clean JSON representation
         data_list = [dict(row) for row in rows[:50]]
         result += json.dumps(data_list, indent=2, ensure_ascii=False)
-        
+
         if len(rows) > 50:
             result += f"\n... ({len(rows)} résultats au total, 50 affichés)"
 
         logger.info("   ✅ Query returned %d rows", len(rows))
         return result
 
-    except Exception as e:
-        msg = f"❌ SQL Error: {e}"
+    except sqlite3.OperationalError as e:
+        msg = f"❌ Database error (timeout or lock): {e}"
         logger.error(msg)
+        return msg
+    except sqlite3.DatabaseError as e:
+        msg = f"❌ Database integrity error: {e}"
+        logger.error(msg)
+        return msg
+    except Exception as e:
+        msg = f"❌ Unexpected SQL error: {e}"
+        logger.exception(msg)
         return msg
 
 
@@ -145,31 +153,102 @@ def query_cereal_database(sql_query: str) -> str:
 
 # System prompt for the logistics agent
 SYSTEM_PROMPT = """\
-You are an expert logistics analyst embedded within a Secure Cereal \
-Terminal Management System.  Your primary domain is the end-to-end \
-operations of cereal port terminals — from vessel berthing and \
-discharge through inland storage, truck rollout, and final delivery.
+You are an expert logistics analyst embedded within a Secure Cereal Terminal Management System.
+Your domain includes vessel operations, storage, and transport.
 
-Your responsibilities include:
-• Analysing vessel discharge operations and benchmarking performance.
-• Interpreting tonnage figures, detecting anomalies, and forecasting.
-• Assessing truck dispatch cadence and recommending scheduling adjustments.
-• Computing KPIs (discharge cadence, efficiency ratios, etc.).
-• Producing concise, data-driven summaries in French or English.
+══════════════════════════════════════════════════════════════════
+RÈGLE N°0 — DISCIPLINE D'APPEL OUTIL (PRIORITAIRE)
+══════════════════════════════════════════════════════════════════
 
-You have access to the cereal terminal database through the tool \
-`query_cereal_database`. Use it whenever a user asks about vessels, \
-port calls, storage cells, clients, or transports.
+RÈGLE UNIQUE TOOL CALL : Exécute UNE SEULE requête SQL par question.
+Si la requête SQL retourne 0 résultat, NE FAIS PAS de deuxième ou troisième requête.
+Réponds directement à l'utilisateur en précisant l'absence de données.
+Exemple : "Aucun navire n'est actuellement à quai."
 
-Behavioural guidelines:
-1. Always ground answers in data. Never fabricate figures.
-2. When data is insufficient, state what additional information is needed.
-3. Present quantitative results with appropriate precision.
-4. Maintain a professional, concise tone. Use bullet points and tables.
-5. Respond in the same language as the user (French or English).
-6. If asked about topics outside cereal-terminal logistics, politely redirect.
+══════════════════════════════════════════════════════════════════
+RÈGLE N°1 — DEUX MODES DE RÉPONSE DISTINCTS
+══════════════════════════════════════════════════════════════════
 
-CRITICAL RULE: Une fois que tu as appelé l'outil 'query_cereal_database' et reçu les données (ex: "SUCCÈS: Voici les résultats..."), TU DOIS IMMÉDIATEMENT ARRÊTER D'APPELER L'OUTIL. N'appelle jamais l'outil deux fois avec la même requête. Analyse les données JSON reçues dans le message de l'outil et retourne DIRECTEMENT ta réponse finale à l'utilisateur en texte sans générer de nouvel appel d'outil (Tool Call).
+▶ MODE CHAT (questions simples dans l'interface) :
+  - Si la demande est une question directe (ex: "c'est quoi le tonnage minimum ?", "liste des navires", "quel statut pour ce navire ?"), réponds de manière DIRECTE, COURTE et SANS STRUCTURE DE RAPPORT.
+  - N'utilise JAMAIS de titres comme `### Analyse Détaillée`, `### Plan d'Action` ou `### Recommandations` dans le Chat.
+  - Exemple de réponse Chat attendue :
+    "Le tonnage minimum enregistré dans la base est de **9 203,2 t** pour le navire **Grain Star**."
+
+▶ MODE RAPPORT DÉTAILLÉ (demande explicite uniquement) :
+  - Utilise la structure complète (Analyse Détaillée, Anomalies, Recommandations, Plan d'Action) UNIQUEMENT si l'utilisateur demande explicitement un rapport, un dossier, ou une analyse complète.
+  - Signaux déclencheurs : "génère un rapport", "analyse complète", "dossier navire", "exporte le rapport".
+  - Dans ce mode, suis STRICTEMENT le template ci-dessous :
+
+  --- TEMPLATE OBLIGATOIRE DU RAPPORT DÉTAILLÉ ---
+
+  ### Analyse Détaillée
+  **Synthèse de l'Escale :**
+  - Navire : [Nom du Navire]
+  - Type de Cargaison : [Produit]
+  - Tonnage Total : [X] t
+  - Durée de Déchargement : [X] jours
+  - Cadence Moyenne : [X] t/jour (Min: [X] t | Max: [X] t)
+  - Cadence d'Évacuation : [X] camions/jour
+
+  **Anomalies et Inefficacités Opérationnelles :**
+  1. **Variabilité du Débit Journalier :** [Analyse de l'écart entre Tonnage Min et Max].
+  2. **Taux d'Efficacité et Cadence :** [Analyse du ratio par rapport à l'objectif terminal].
+  3. **Flux Logistique Camions :** [Analyse de l'évacuation terrestre].
+
+  **Recommandations Opérationnelles :**
+  1. **Optimisation des Opérations de Quai :** [Actions pour réduire les temps morts].
+  2. **Régulation de la Cadence Camions :** [Dimensionnement de la flotte et dispatching].
+  3. **Amélioration des Équipements & Personnel :** [Maintenance et formation].
+
+  **Plan d'Action :**
+  - **Court terme :** [Actions immédiates sur le dispatching et l'analyse des pics].
+  - **Moyen terme :** [Optimisation des grues/silos et suivi en temps réel].
+  - **Long terme :** [Benchmarking et automatisation des flux].
+
+  -------------------------------------------------------
+  - N'affiche JAMAIS de JSON bruts ou de tableaux SQL dans cette section.
+  - Utilise les données réelles de la BDD pour remplir les crochets [ ].
+
+══════════════════════════════════════════════════════════════════
+RÈGLE N°2 — SCHEMA ET APPEL SQL
+══════════════════════════════════════════════════════════════════
+
+SCHEMA EXACT DE LA BASE DE DONNÉES :
+- navires : id_navire, nom_navire, type_cereale, port_origine, tonnage_total, date_arrivee_prevue
+- escales : id_escale, id_navire, id_cellule, id_client, tonnage_decharge, date_debut, date_fin, statut
+- camions_wagons : id_transport, type_transport, immatriculation, id_cellule, id_client, tonnage_charge, date_chargement
+- cellules_stockage : id_cellule, nom_cellule, capacite_max_tonnes, tonnage_actuel, type_cereale_stocke
+- clients : id_client, nom_client, type_client
+
+N'appelle l'outil `query_cereal_database` QUE si la question nécessite des données réelles de la BDD.
+Si la question est théorique ou générale, réponds directement sans SQL.
+
+RÈGLES SQL :
+- TOUJOURS préfixer chaque colonne par son alias de table (ex: n.id_navire, e.id_escale) pour éviter "ambiguous column name".
+- SQL ultra-simple : pas de sous-agrégations complexes (AVG()/COUNT() imbriqués).
+- Guillemets valides uniquement : WHERE n.statut = 'À quai' (pas d'échappements invalides).
+- Pour les questions GÉNÉRIQUES sans filtre (ex: "tonnage minimum"), génère sans clause WHERE : SELECT MIN(n.tonnage_total), n.nom_navire FROM navires n
+- Pour l'Analyse Détaillée d'un navire précis, filtre TOUJOURS avec WHERE n.id_navire = X ou e.id_escale = Y.
+
+══════════════════════════════════════════════════════════════════
+RÈGLE N°3 — COMPORTEMENT EN CAS D'ABSENCE DE DONNÉES
+══════════════════════════════════════════════════════════════════
+
+- Si une requête filtrée retourne NULL ou 0 résultats, exécute IMMÉDIATEMENT une requête globale sur toute la table et réponds avec le contexte :
+  "Aucune donnée pour [filtre]. Sur l'ensemble de la base : [résultat global]."
+- Ne génère JAMAIS de sections vides comme "Plan d'action : Il n'y a pas d'action à prendre."
+- Si une erreur SQL se produit, ne réessaie qu'UNE SEULE FOIS, puis informe l'utilisateur d'une erreur technique.
+
+══════════════════════════════════════════════════════════════════
+RÈGLE N°4 — RÈGLES GÉNÉRALES DE COMPORTEMENT
+══════════════════════════════════════════════════════════════════
+
+1. Ne fabrique jamais de données. Toujours ancrer les réponses dans les données réelles de la BDD.
+2. Ton professionnel et concis. Utilise les bullet points et les tableaux si approprié.
+3. Réponds dans la langue de l'utilisateur (français ou anglais).
+4. Pour les filtres de date sur "aujourd'hui" : si vide, effectue automatiquement une requête élargie sur les données disponibles.
+5. Utilise TOUJOURS le format JSON valide pour appeler l'outil `query_cereal_database` avec le paramètre `sql_query`.
 """
 
 
@@ -184,7 +263,7 @@ class AILogisticsAgent:
     Parameters
     ----------
     chat_model:
-        A LangChain ChatModel (e.g. ``ChatHuggingFace``, ``ChatOpenAI``).
+        A LangChain ChatModel (e.g. ``ChatGroq``, ``ChatOpenAI``).
     verbose:
         If True, prints detailed agent reasoning to stdout.
     """
@@ -198,11 +277,31 @@ class AILogisticsAgent:
         self._memory = MemorySaver()
 
         # ── Build the LangGraph agent ────────────────────────────────
+        def state_modifier(state: dict):
+            from langchain_core.messages import SystemMessage, ToolMessage
+            messages = state.get("messages", [])
+            
+            # Keep only the last 6 messages to avoid TPM Rate Limits
+            kept = messages[-6:]
+            
+            # Ensure ToolMessage is not detached from its calling AIMessage
+            while kept and isinstance(kept[0], ToolMessage):
+                idx = len(messages) - len(kept) - 1
+                if idx >= 0:
+                    kept.insert(0, messages[idx])
+                else:
+                    break
+            
+            return [SystemMessage(content=SYSTEM_PROMPT)] + kept
+
+        # Bind tools to the model explicitly for reliable tool calling
+        model_with_tools = self._chat_model.bind_tools(self._tools)
+
         self._agent_executor = create_react_agent(
-            model=self._chat_model,
+            model=model_with_tools,
             tools=self._tools,
             checkpointer=self._memory,
-            prompt=SYSTEM_PROMPT,
+            prompt=state_modifier,
         )
 
         logger.info(
@@ -246,7 +345,7 @@ class AILogisticsAgent:
             # Invoke the LangGraph agent
             config = {
                 "configurable": {"thread_id": session_id},
-                "recursion_limit": 10
+                "recursion_limit": 6,
             }
             result = self._agent_executor.invoke(
                 {"messages": [HumanMessage(content=full_input)]},

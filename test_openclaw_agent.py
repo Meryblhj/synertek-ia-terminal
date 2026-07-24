@@ -4,7 +4,7 @@ Test script for the LangChain-orchestrated AI Logistics Agent.
 ==============================================================
 
 This script verifies the full agent pipeline end-to-end:
-  1. Initialises the LangChain agent with the HuggingFace model
+  1. Initialises the LangChain agent with the Groq model
   2. Creates a chat session with a unique session_id
   3. Sends a database question → validates Tool Calling is triggered
   4. Sends a conversational question → validates no tool is called
@@ -15,7 +15,7 @@ Usage:
     python test_openclaw_agent.py
 
 Requirements:
-    - HF_API_TOKEN must be set in .env or environment
+    - GROQ_API_KEY must be set in .env or environment
     - terminal_cerealier.db must exist (in project root or api/)
 """
 
@@ -25,6 +25,7 @@ import logging
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 # ── Ensure project root is on sys.path ──────────────────────────────────
@@ -73,21 +74,21 @@ def run_test() -> None:
     """Execute the full agent test suite."""
 
     # ── Check prerequisites ──────────────────────────────────────────
-    hf_token = os.getenv("HF_API_TOKEN")
-    if not hf_token:
-        print("❌ ERROR: HF_API_TOKEN not found in environment.")
-        print("   Set it in .env or export it before running this test.")
+    groq_token = os.getenv("GROQ_API_KEY", "")
+    if not groq_token or not groq_token.startswith("gsk_") or "your_groq_key" in groq_token:
+        print("❌ ERROR: A valid GROQ_API_KEY (starting with 'gsk_') was not found in environment.")
+        print("   Please set a real key in your .env file or export it before running this test.")
         sys.exit(1)
 
     print_banner("INITIALISATION DE L'AGENT LANGCHAIN")
 
     # ── Step 1: Create the LangChain ChatModel ───────────────────────
-    print("\n  ⏳ Creating LangChain ChatModel (HuggingFace)...")
+    print("\n  ⏳ Creating LangChain ChatModel (Groq)...")
     from infrastructure.llm.langchain_llm_adapter import create_chat_model
 
     chat_model = create_chat_model(
-        model_id="Qwen/Qwen2.5-7B-Instruct",
-        max_new_tokens=2000,
+        model_id="llama-3.1-8b-instant",
+        max_new_tokens=800,
         temperature=0.7,
     )
     print("  ✅ ChatModel created successfully")
@@ -99,8 +100,8 @@ def run_test() -> None:
     agent = AILogisticsAgent(chat_model=chat_model, verbose=True)
     print("  ✅ Agent created with 1 tool: query_cereal_database")
 
-    session_id = f"test-session-{int(time.time())}"
-    print(f"  📋 Session ID: {session_id}")
+    session_1 = f"test-1-{uuid.uuid4()}"
+    print(f"  📋 Session ID Test 1 & 3: {session_1}")
 
     # ══════════════════════════════════════════════════════════════════
     # TEST 1: Question requiring database access (Tool Calling)
@@ -113,16 +114,23 @@ def run_test() -> None:
     print("-" * 70)
 
     t0 = time.time()
-    result_1 = agent.query(question_1, session_id=session_id)
+    result_1 = agent.query(question_1, session_id=session_1)
     elapsed_1 = time.time() - t0
 
     print("-" * 70)
     print(f"\n  ⏱️  Response time: {elapsed_1:.1f}s")
-    print(f"\n  🤖 Agent Response:")
-    print(f"     {result_1['response'][:500]}")
+    if "Désolé, une erreur s'est produite" in result_1['response']:
+        print(f"\n  ❌ API Error Detected:")
+        print(f"     {result_1['response']}")
+    else:
+        print(f"\n  🤖 Agent Response:")
+        print(f"     {result_1['response'][:500]}")
 
-    print("\n  📊 Tool Calling Details:")
-    print_tool_calls(result_1["tool_calls"])
+        print("\n  📊 Tool Calling Details:")
+        print_tool_calls(result_1["tool_calls"])
+
+    print("\n  ⏳ Attente de 10s pour éviter le Rate Limit Groq...")
+    time.sleep(10)
 
     # ══════════════════════════════════════════════════════════════════
     # TEST 2: Conversational question (no tool needed)
@@ -135,7 +143,8 @@ def run_test() -> None:
     print("-" * 70)
 
     t0 = time.time()
-    result_2 = agent.query(question_2, session_id=session_id)
+    session_2 = f"test-2-{uuid.uuid4()}"
+    result_2 = agent.query(question_2, session_id=session_2)
     elapsed_2 = time.time() - t0
 
     print("-" * 70)
@@ -145,6 +154,9 @@ def run_test() -> None:
 
     print("\n  📊 Tool Calling Details:")
     print_tool_calls(result_2["tool_calls"])
+
+    print("\n  ⏳ Attente de 10s pour éviter le Rate Limit Groq...")
+    time.sleep(10)
 
     # ══════════════════════════════════════════════════════════════════
     # TEST 3: Follow-up question (tests memory persistence)
@@ -158,7 +170,7 @@ def run_test() -> None:
     print("-" * 70)
 
     t0 = time.time()
-    result_3 = agent.query(question_3, session_id=session_id)
+    result_3 = agent.query(question_3, session_id=session_1)
     elapsed_3 = time.time() - t0
 
     print("-" * 70)
@@ -168,6 +180,9 @@ def run_test() -> None:
 
     print("\n  📊 Tool Calling Details:")
     print_tool_calls(result_3["tool_calls"])
+
+    print("\n  ⏳ Attente de 10s pour éviter le Rate Limit Groq...")
+    time.sleep(10)
 
     # ══════════════════════════════════════════════════════════════════
     # TEST 4: Another database question to show versatility
@@ -180,7 +195,8 @@ def run_test() -> None:
     print("-" * 70)
 
     t0 = time.time()
-    result_4 = agent.query(question_4, session_id=session_id)
+    session_4 = f"test-4-{uuid.uuid4()}"
+    result_4 = agent.query(question_4, session_id=session_4)
     elapsed_4 = time.time() - t0
 
     print("-" * 70)
@@ -196,16 +212,27 @@ def run_test() -> None:
     # ══════════════════════════════════════════════════════════════════
     print_banner("RÉSUMÉ DES TESTS")
 
-    history = agent.get_conversation_history(session_id)
+    history = agent.get_conversation_history(session_1)
     sessions = agent.get_active_sessions()
 
-    print(f"\n  📋 Session ID         : {session_id}")
+    print(f"\n  📋 Sessions Created   : 3 (Tests 1&3, Test 2, Test 4)")
     print(f"  💬 Messages in memory : {len(history)}")
     print(f"  🔑 Active sessions    : {sessions}")
-    print(f"\n  Test 1 (BDD)          : {'✅ Tool Called' if result_1['tool_calls'] else '⚠️ No Tool'} — {elapsed_1:.1f}s")
-    print(f"  Test 2 (Conversation) : {'✅ No Tool' if not result_2['tool_calls'] else '⚠️ Tool Called'} — {elapsed_2:.1f}s")
-    print(f"  Test 3 (Follow-up)    : {'✅ Tool Called' if result_3['tool_calls'] else '⚠️ No Tool'} — {elapsed_3:.1f}s")
-    print(f"  Test 4 (Stats BDD)    : {'✅ Tool Called' if result_4['tool_calls'] else '⚠️ No Tool'} — {elapsed_4:.1f}s")
+
+    def test_status(result):
+        if "Désolé, une erreur" in result["response"]:
+            return "❌ API Error"
+        return '✅ Tool Called' if result['tool_calls'] else '⚠️ No Tool'
+
+    def test_no_tool_status(result):
+        if "Désolé, une erreur" in result["response"]:
+            return "❌ API Error"
+        return '✅ No Tool' if not result['tool_calls'] else '⚠️ Tool Called'
+
+    print(f"\n  Test 1 (BDD)          : {test_status(result_1)} — {elapsed_1:.1f}s")
+    print(f"  Test 2 (Conversation) : {test_no_tool_status(result_2)} — {elapsed_2:.1f}s")
+    print(f"  Test 3 (Follow-up)    : {test_status(result_3)} — {elapsed_3:.1f}s")
+    print(f"  Test 4 (Stats BDD)    : {test_status(result_4)} — {elapsed_4:.1f}s")
 
     print("\n  📝 Conversation History:")
     for i, msg in enumerate(history):
