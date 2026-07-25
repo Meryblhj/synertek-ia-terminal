@@ -4,5 +4,5 @@ sqlalchemy
 pydantic
 fastapi
 uvicorn
-langgraph
-langchain_core
+langgraph==1.2.6
+langchain_core==1.4.8
